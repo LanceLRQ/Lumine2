@@ -5,6 +5,7 @@ use the foreground window. Capture, window focus and input come from the
 Windows or Linux backend modules.
 """
 
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes
 import math
@@ -515,6 +516,12 @@ class GeneralGameEnv(gym.Env):
         if confine is not None and self.game_hwnd:
             confine(self.game_hwnd)
 
+    def _pointer_confinement(self):
+        confinement = getattr(desktop, "pointer_confinement", None)
+        if confinement is not None and self.game_hwnd:
+            return confinement(self.game_hwnd)
+        return nullcontext()
+
     def _execute_one_step(self, action):
         self._check_realtime_input()
         with self._input_lock:
@@ -542,6 +549,8 @@ class GeneralGameEnv(gym.Env):
             self._check_realtime_input()
             with self._input_lock:
                 self._check_action_available()
+                if key in MOUSE_BUTTON_MAPPING:
+                    self._confine_pointer()
                 self.active_keys.add(key)
                 self._set_key(key, True)
         x, y, wheel = mouse
@@ -549,7 +558,8 @@ class GeneralGameEnv(gym.Env):
         if x or y:
             with self._input_lock:
                 self._check_action_available()
-                result = inputs.move_mouse(x, y)
+                with self._pointer_confinement():
+                    result = inputs.move_mouse(x, y)
                 if result is False or result is None:
                     raise RuntimeError("Input mouse movement failed")
                 self._confine_pointer()
@@ -557,6 +567,7 @@ class GeneralGameEnv(gym.Env):
             self._check_realtime_input()
             with self._input_lock:
                 self._check_action_available()
+                self._confine_pointer()
                 result = inputs.scroll(clicks=int(wheel))
                 if result is False or result is None:
                     raise RuntimeError("Input mouse wheel failed")
