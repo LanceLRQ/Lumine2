@@ -9,24 +9,35 @@ JOIN_SECONDS = 1  # how long leaving the controller waits for the watcher thread
 
 
 class StopController:
-    def __init__(self):
-        self.event = threading.Event()
+    def __init__(self, *, event=None, on_pause=None):
+        self.event = event if event is not None else threading.Event()
+        self.on_pause = on_pause
         self.closed = threading.Event()
         self.thread = None
 
     def __enter__(self):
         desktop, _ = platform_modules()
-        chord_pressed, close_chord_reader = desktop.stop_chord_reader()
+        chord_pressed, close_chord_reader = (desktop.stop_chord_reader() if self.on_pause is None
+                                             else desktop.stop_chord_reader(include_pause=True))
 
         def watch():
             # The thread that polls the reader also closes it, so its keyboard
             # devices and X connection are released even when __exit__ gives
             # up waiting for a poll that hangs.
+            pause_was_pressed = False
             try:
                 while not self.closed.wait(0.01):
-                    if chord_pressed():
+                    chords = chord_pressed()
+                    if self.on_pause is None:
+                        stop_pressed, pause_pressed = chords, False
+                    else:
+                        stop_pressed, pause_pressed = chords
+                    if stop_pressed or self.event.is_set():
                         self.event.set()
                         return
+                    if pause_pressed and not pause_was_pressed:
+                        self.on_pause()
+                    pause_was_pressed = pause_pressed
             except BaseException:
                 # Without the hotkey the run could no longer be stopped from
                 # inside the game, so a failing reader stops it.

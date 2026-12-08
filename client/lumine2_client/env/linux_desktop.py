@@ -253,7 +253,7 @@ def capslock_on():
     return False
 
 
-def stop_chord_reader():
+def stop_chord_reader(*, include_pause=False):
     """Return (pressed, close) for Ctrl+F12.
 
     Keyboards are read directly where the user may (the 'input' group), which
@@ -275,19 +275,27 @@ def stop_chord_reader():
 
     def pressed():
         nonlocal display, retry_at
-        if keyboards and linux_input.stop_chord_pressed(keyboards):
-            return True
+        options = {"include_pause": True} if include_pause else {}
+        physical = (False, False) if include_pause else False
+        if keyboards:
+            physical = linux_input.stop_chord_pressed(keyboards, **options)
+        stop_pressed = physical[0] if include_pause else physical
+        if stop_pressed:
+            return physical
         if display is None and time.monotonic() >= retry_at:
             retry_at = time.monotonic() + X11_RETRY_SECONDS
             display = linux_x11.open_display()
         if display is not None:
             try:
-                return display.stop_chord_pressed()
+                virtual = display.stop_chord_pressed(**options)
+                if include_pause:
+                    return virtual[0], physical[1] or virtual[1]
+                return virtual
             except RuntimeError:  # the X server went away; it is retried above
                 display.close()
                 display = None
                 retry_at = time.monotonic() + X11_RETRY_SECONDS
-        return False
+        return physical
 
     def close():
         nonlocal display, retry_at

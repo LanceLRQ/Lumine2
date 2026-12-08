@@ -218,3 +218,46 @@ def parse_output(raw_string):
                .replace("<|thought_end|>", "")
                .strip())
     return thought, actions
+
+
+class IncrementalActionParser:
+    """Yield validated slices from an action-first reply as delimiters arrive."""
+
+    def __init__(self):
+        self._text = ""
+        self._emitted = []
+        self._mouse = None
+
+    @property
+    def action_first(self):
+        return self._text.startswith(_START)
+
+    def feed(self, delta):
+        self._text += delta
+        if _END in self._text:
+            _, actions = self.finish()
+            ready = actions[len(self._emitted):]
+        elif self.action_first:
+            parts = self._text[len(_START):].split(_SEPARATOR)
+            complete = parts[1:-1]
+            if len(parts) == 1 or len(complete) == len(self._emitted):
+                return []
+            if len(complete) >= NUM_CHUNK:
+                raise ValueError(f"Action block must contain at most {NUM_CHUNK} keyboard slices")
+            if self._mouse is None:
+                self._mouse = _mouse_components(parts[0])
+            if self._mouse[2]:
+                return []  # Wheel allocation depends on the final slice count.
+            mouse = _mouse_slices(self._mouse, NUM_CHUNK)
+            ready = [(mouse[i], parse_keyboard(complete[i]))
+                     for i in range(len(self._emitted), len(complete))]
+        else:
+            return []
+        self._emitted.extend(ready)
+        return ready
+
+    def finish(self):
+        thought, actions = parse_output(self._text)
+        if self._emitted != actions[:len(self._emitted)]:
+            raise ValueError("Final action disagrees with streamed slices")
+        return thought, actions

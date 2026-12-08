@@ -1,6 +1,7 @@
 """Command line, prompt loading, and startup for the evaluation loop."""
 
 import argparse
+from dataclasses import replace
 from datetime import datetime
 import os
 from pathlib import Path
@@ -29,7 +30,14 @@ def parse_args(argv=None):
     parser.add_argument("--monitor-index", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
     parser.add_argument("--frame-size", default=None,
-                        help="Max model input resolution WxH (e.g. 1280x720, 960x540, 864x480, 640x360, or auto; capped at 1920x1080; overrides LUMINE_FRAME_SIZE, default: 1280x720)")
+                        help="Model input resolution WxH, auto, or dynamic (720p/540p; "
+                             "overrides LUMINE_FRAME_SIZE, default: 1280x720)")
+    parser.add_argument("--stream-actions", action="store_true",
+                        help="Execute complete action slices while the model is still replying")
+    parser.add_argument("--pause-hotkey", action="store_true",
+                        help="Enable Ctrl+F9 to pause and resume evaluation")
+    parser.add_argument("--action-continuity", choices=("default", "adaptive", "off"), dest="continuity_override",
+                        help="Override the input handoff mode in config.json")
     parser.add_argument("--no-crop-window", action="store_true",
                         help="Capture the full monitor instead of cropping to the focused game window")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
@@ -133,18 +141,35 @@ def build_system_prompt(template, instruction, history_rounds=None):
     return template.replace("<instruction>", instruction)
 
 
-def run_evaluation(run_loop, argv=None):
+def run_evaluation(run_loop, argv=None, *, controller=None):
     args = parse_args(argv)
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
+    if args.continuity_override is not None:
+        mode = "default" if args.continuity_override == "off" else args.continuity_override
+        args.action_continuity = replace(args.action_continuity, mode=mode)
+        if mode == "adaptive" and not args.action_profile:
+            from lumine2_client.env.action_continuity import ActionKind
+            # When adaptive continuity is requested without an explicit per-game
+            # profile, treat keyboard handoff_release_keys (e.g. W/A/S/D) as continuous.
+            args.action_profile = {
+                key: ActionKind.CONTINUOUS
+                for key in args.handoff_release_keys
+                if key not in {"LMB", "MMB", "RMB"}
+            }
+    if args.pause_hotkey and controller is None:
+        from lumine2_client.session import SessionController
+
+        controller = SessionController()
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
     from lumine2_client.env.game_env import CAPTURE_BEFORE_COUNTDOWN, GeneralGameEnv
     from lumine2_client.model.client import make_model_client
-    from lumine2_client.model.inference import set_target_frame_size
-    resolved_size = set_target_frame_size(args.frame_size)
-    size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
+    resolved_size = parse_frame_size(args.frame_size)
+    size_label = "dynamic (1280x720 / 960x540)" if resolved_size == "dynamic" else (
+        f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
+    )
     # Window cropping is implemented for Windows only; Linux captures the monitor.
     crop_to_window = not args.no_crop_window and sys.platform == "win32"
     print(f"Capture: {'game window crop' if crop_to_window else 'full monitor'} -> model input {size_label}", flush=True)
@@ -154,12 +179,18 @@ def run_evaluation(run_loop, argv=None):
     save_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Execution log: {save_path.resolve()}", flush=True)
     print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
+    stop_options = {}
+    if controller is not None:
+        stop_options = {"event": controller.stop_event, "on_pause": controller.toggle_pause}
+        print("Press Ctrl+F9 to pause or resume.", flush=True)
     try:
-        with StopController() as stop, make_model_client(endpoint=args.model_api_url) as client:
+        with StopController(**stop_options) as stop, make_model_client(endpoint=args.model_api_url) as client:
             server_config = stop.call(client.check_server_config, log_path=save_path)
             prompt = load_prompt(args.game, client.mode)
-            system_prompt = build_system_prompt(
-                prompt, args.instruction, server_config.get("reasoning_history_rounds"))
+            def prompt_for(instruction):
+                return build_system_prompt(prompt, instruction, server_config.get("reasoning_history_rounds"))
+
+            system_prompt = prompt_for(args.instruction)
             model = InterruptibleModel(client, stop)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
@@ -182,7 +213,8 @@ def run_evaluation(run_loop, argv=None):
                 if game is None:
                     game = open_game()
                 with save_path.open("a", encoding="utf-8") as fout:
-                    run_loop(game, model, args, fout, system_prompt=system_prompt)
+                    control = dict(controller=controller, build_updated_prompt=prompt_for) if controller is not None else {}
+                    run_loop(game, model, args, fout, system_prompt=system_prompt, **control)
             finally:
                 if game is not None:
                     game.close()

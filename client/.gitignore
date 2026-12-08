@@ -20,6 +20,7 @@ dist/
 .pytest_cache/
 
 # Local run artifacts
+ui_settings.json
 execution_data/
 *.jsonl
 *.log

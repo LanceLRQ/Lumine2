@@ -11,7 +11,11 @@ import cv2
 import numpy as np
 import requests
 
-from lumine2_client.model.action_protocol import empty_action_batch
+from lumine2_client.env.action_batch import ActionInterrupted
+from lumine2_client.model.action_protocol import IncrementalActionParser, empty_action_batch
+from lumine2_client.model.frame_size import (
+    HIGH_FRAME_SIZE, MAX_FRAME_HEIGHT, MAX_FRAME_WIDTH, parse_frame_size,
+)
 
 
 def error_details(exc, phase):
@@ -50,25 +54,64 @@ def error_details(exc, phase):
 
 
 def infer_action(model_client, frame, instruction, system_message,
-                 observation_index, process_frame, parse_output):
+                 observation_index, process_frame, parse_output, *, stream_batch=None,
+                 frame_options=None, admit_request=None, on_progress=None):
     """Return an action and its log record; only the caller writes the log."""
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
               "processed_frame": None, "raw_output": None,
               "request_started_at_unix": None, "response_received_at_unix": None,
               "inference_started_monotonic": started,
-              "inference_started_at_unix": time.time()}
+              "inference_started_at_unix": time.time(), "stream_actions": stream_batch is not None,
+              "first_slice_latency_ms": None}
+    parser = IncrementalActionParser() if stream_batch is not None else None
+    parse_failure = None
+
+    def on_delta(delta):
+        nonlocal parse_failure
+        if parse_failure is not None:
+            return
+        try:
+            slices = parser.feed(delta)
+        except ValueError as exc:
+            parse_failure = exc
+            return
+        if slices and on_progress is not None and not stream_batch.first_slice_ready.is_set():
+            first_ms = (getattr(model_client, "last_request_timing", None) or {}).get("first_slice_ms")
+            if first_ms is not None:
+                on_progress(first_slice_latency_ms=first_ms)
+        if slices and parser.action_first:
+            stream_batch.publish(slices)
+
     phase = "preprocess"
     try:
-        processed = process_frame(frame)
+        if frame_options is None:
+            processed = process_frame(frame)
+        else:
+            frame_size, reason = frame_options
+            record.update(frame_size_reason=reason, sent_frame_size=None)
+            processed = process_frame(frame, frame_size=frame_size, metadata=record)
         record["processed_frame"] = processed
         content = ([{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}]
                    if processed else [])
         phase = "request"
+        if admit_request is not None:
+            nudge = admit_request()
+            if nudge:
+                content.append({"type": "text", "text": nudge})
+                record["nudge"] = nudge
+        if on_progress is not None:
+            on_progress(sent_frame_size=record.get("sent_frame_size"),
+                        frame_size_reason=record.get("frame_size_reason"),
+                        status="thinking" if record.get("frame_size_reason") == "forced_thinking_next" else "running")
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())
         try:
-            output = model_client.complete([system_message, {"role": "user", "content": content}], observation_index=observation_index)
+            messages = [system_message, {"role": "user", "content": content}]
+            if stream_batch is None:
+                output = model_client.complete(messages, observation_index=observation_index)
+            else:
+                output = model_client.complete_stream(messages, observation_index=observation_index, on_delta=on_delta)
         finally:
             # Stamp in the worker, before history parsing or coordinator waits.
             record.update(response_received_at_unix=time.time(),
@@ -76,6 +119,7 @@ def infer_action(model_client, frame, instruction, system_message,
             transport_timing = getattr(model_client, "last_request_timing", None)
             if isinstance(transport_timing, dict):
                 record["transport_timing"] = copy.deepcopy(transport_timing)
+                record["first_slice_latency_ms"] = transport_timing.get("first_slice_ms")
                 for key in ("request_started_at_unix", "response_received_at_unix",
                             "request_started_monotonic", "response_received_monotonic"):
                     value = transport_timing.get(key)
@@ -90,7 +134,12 @@ def infer_action(model_client, frame, instruction, system_message,
             record["reasoning_context"] = {key: value for key, value in context.items() if key != "history"}
             record["reasoning_history"] = [_history_result(pair, parse_output) for pair in context["history"]]
         phase = "parse"
+        if parse_failure is not None:
+            raise parse_failure
         thought, action = parse_output(output)
+    except ActionInterrupted:
+        thought, action = "", []
+        record["discarded"] = True
     except Exception as exc:
         thought, action = "", empty_action_batch()
         record.update(error=str(exc), error_phase=phase, fallback="empty_action",
@@ -98,23 +147,24 @@ def infer_action(model_client, frame, instruction, system_message,
     finished = time.perf_counter()
     record.update(inference_finished_monotonic=finished,
                   inference_finished_at_unix=time.time())
-    latency_start = record.get("request_started_monotonic", started)
-    latency_end = record.get("response_received_monotonic", finished)
+    latency_start = record.get("request_started_monotonic") or started
+    latency_end = record.get("response_received_monotonic") or finished
     raw_output = record["raw_output"]
     # A tagged thought can be empty after parsing but still took a reasoning turn.
     emitted = bool(thought) or (isinstance(raw_output, str)
                                and "<|thought_start|>" in raw_output.partition("<|action_start|>")[0])
     record.update(thought=thought, action_string=action,
-                  inference_status="error" if "error" in record else "completed",
+                  inference_status="cancelled" if record.get("discarded") else "error" if "error" in record else "completed",
                   inference_latency_ms=(latency_end - latency_start) * 1000,
                   reasoning_emitted=emitted,
                   reasoning_received_at_unix=record["response_received_at_unix"] if emitted else None)
+    if stream_batch is not None:
+        stream_batch.finish(action, record)
     return thought, action, record
 
 
-from lumine2_client.model.frame_size import MAX_FRAME_HEIGHT, MAX_FRAME_WIDTH, parse_frame_size
-
-_TARGET_FRAME_SIZE = (1280, 720)
+_TARGET_FRAME_SIZE = HIGH_FRAME_SIZE
+_USE_TARGET = object()
 
 
 def set_target_frame_size(spec):
@@ -127,13 +177,16 @@ if os.environ.get("LUMINE_FRAME_SIZE"):
     _TARGET_FRAME_SIZE = parse_frame_size(os.environ["LUMINE_FRAME_SIZE"])
 
 
-def process_frame(frame):
+def process_frame(frame, *, frame_size=_USE_TARGET, metadata=None):
     if frame is None:
         return None
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
         frame = np.asarray(np.clip(frame, 0, 255), dtype=np.uint8)
     h, w = frame.shape[:2]
-    max_w, max_h = _TARGET_FRAME_SIZE if _TARGET_FRAME_SIZE is not None else (MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT)
+    target = _TARGET_FRAME_SIZE if frame_size is _USE_TARGET else frame_size
+    if target == "dynamic":
+        target = HIGH_FRAME_SIZE
+    max_w, max_h = target if target is not None else (MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT)
     # Downscale larger captures to fit within the target budget, but never
     # upscale smaller cropped windows so smaller windows run faster automatically.
     scale = min(1.0, max_w / max(w, 1), max_h / max(h, 1))
@@ -143,6 +196,8 @@ def process_frame(frame):
         resized = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
     else:
         resized = frame
+    if metadata is not None:
+        metadata["sent_frame_size"] = f"{resized.shape[1]}x{resized.shape[0]}"
     ok, encoded = cv2.imencode(".jpg", resized)
     if not ok:
         raise RuntimeError("Failed to JPEG-encode captured frame")

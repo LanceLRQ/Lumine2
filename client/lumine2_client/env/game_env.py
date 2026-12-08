@@ -113,6 +113,10 @@ class GeneralGameEnv(gym.Env):
         self.action_duration = 1 / action_fps
         self.max_frame_age_seconds = MAX_FRAME_AGE_SECONDS
         self._executing_realtime = False
+        self._action_check = None
+        self._input_lock = threading.RLock()
+        self._input_revision = 0
+        self.reserve_pause_chord = False
         self._focus_wait_seconds = 0.0
         self._action_timer = None
         self.monitor_index = monitor_index
@@ -376,20 +380,22 @@ class GeneralGameEnv(gym.Env):
                 ) from focus_error
         return False
 
-    def _assert_game_focus(self):
+    def _assert_game_focus(self, *, check_action=None):
         """Allow ten seconds to switch back, with held inputs released."""
         self._check_stop()
         if self.game_hwnd:
             if not desktop.window_exists(self.game_hwnd):
                 raise RuntimeError("The selected game window has closed")
             if desktop.foreground_window() != self.game_hwnd:
-                held_keys = self.active_keys.copy()
+                with self._input_lock:
+                    held_keys = self.active_keys.copy()
+                    revision = self._input_revision
                 started = time.monotonic()
                 while True:
                     self._execute_no_op_action()
                     print("Game lost focus; input paused. Switch back within 10s. "
                           "(Ctrl+F12 stops)", flush=True)
-                    if not self._wait_for_game_focus(10):
+                    if not self._wait_for_game_focus(10, check_action=check_action):
                         raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
                     # Restore even a partly pressed slice before its caller
                     # resumes. Recheck each press in case focus is lost again.
@@ -398,8 +404,12 @@ class GeneralGameEnv(gym.Env):
                         if (not desktop.window_exists(self.game_hwnd) or
                                 desktop.foreground_window() != self.game_hwnd):
                             break
-                        self.active_keys.add(key)
-                        self._set_key(key, True)
+                        with self._input_lock:
+                            if check_action is not None:
+                                check_action()
+                            if revision == self._input_revision:
+                                self.active_keys.add(key)
+                                self._set_key(key, True)
                     else:
                         break
                 self._focus_wait_seconds += time.monotonic() - started
@@ -407,10 +417,12 @@ class GeneralGameEnv(gym.Env):
                 return True
         return False
 
-    def _wait_for_game_focus(self, timeout):
+    def _wait_for_game_focus(self, timeout, *, check_action=None):
         deadline = time.monotonic() + timeout
         while True:
             self._check_stop()
+            if check_action is not None:
+                check_action()
             if not desktop.window_exists(self.game_hwnd):
                 raise RuntimeError("The selected game window has closed")
             if desktop.foreground_window() == self.game_hwnd:
@@ -441,7 +453,8 @@ class GeneralGameEnv(gym.Env):
             signature = tuple(map(int, thumb.mean(axis=2).ravel()))
         return Observation(frame_id, captured, signature, frame.shape[:2])
 
-    def step(self, action, *, keep_inputs=None, on_slice=None, on_batch_complete=None):
+    def step(self, action, *, keep_inputs=None, on_slice=None, on_batch_complete=None,
+             check_action=None):
         """Execute every slice of one batch, optionally keeping inputs held.
 
         No observation is captured here; the coordinator in run.py takes its
@@ -451,8 +464,13 @@ class GeneralGameEnv(gym.Env):
         while it owns the inputs. If absent or false, all inputs are released.
         """
         retain_inputs = False
+        self._action_check = check_action
         try:
-            self._assert_game_focus()
+            self._check_action_available()
+            if check_action is None:
+                self._assert_game_focus()
+            else:
+                self._assert_game_focus(check_action=check_action)
             self._executing_realtime = True
             for slice_action in action:
                 self._execute_one_step(slice_action)
@@ -466,6 +484,7 @@ class GeneralGameEnv(gym.Env):
                 retain_inputs = bool(keep_inputs())
         finally:
             self._executing_realtime = False
+            self._action_check = None
             if not retain_inputs:
                 self._execute_no_op_action()
 
@@ -478,10 +497,18 @@ class GeneralGameEnv(gym.Env):
             raise RuntimeError(f"Input {'press' if pressed else 'release'} failed for {key!r}")
         return result
 
-    def _check_realtime_input(self):
+    def _check_action_available(self):
         self._check_stop()
+        if self._action_check is not None:
+            self._action_check()
+
+    def _check_realtime_input(self):
+        self._check_action_available()
         if self._executing_realtime:
-            self._assert_game_focus()
+            if self._action_check is None:
+                self._assert_game_focus()
+            else:
+                self._assert_game_focus(check_action=self._action_check)
 
     def _confine_pointer(self):
         confine = getattr(desktop, "confine_pointer", None)
@@ -490,7 +517,9 @@ class GeneralGameEnv(gym.Env):
 
     def _execute_one_step(self, action):
         self._check_realtime_input()
-        self._confine_pointer()
+        with self._input_lock:
+            self._check_action_available()
+            self._confine_pointer()
         mouse, keys = action
         if (len(mouse) != 3 or any(isinstance(value, bool) or not isinstance(value, Integral)
                                    for value in mouse) or
@@ -499,29 +528,38 @@ class GeneralGameEnv(gym.Env):
         started = time.monotonic()
         focus_wait_before = self._focus_wait_seconds
         desired = {key if key in MOUSE_BUTTON_MAPPING else key.lower() for key in keys}
-        # Reserve the stop chord for the operator.
+        # Reserve operator hotkeys even when the model emits their keys.
         if desired & {"ctrl", "ctrlleft", "ctrlright"}:
             desired.discard("f12")
-        self._release_keys(self.active_keys - desired)
-        # Real-time handoffs preserve held keys/buttons without sending a new
-        # down event. Paused callers retain their existing repeat behavior.
-        press_keys = desired - self.active_keys if self._executing_realtime else desired
+            if self.reserve_pause_chord:
+                desired.discard("f9")
+        with self._input_lock:
+            self._check_action_available()
+            self._release_keys(self.active_keys - desired)
+            # Preserve held inputs across real-time handoffs.
+            press_keys = desired - self.active_keys if self._executing_realtime else desired
         for key in press_keys:
             self._check_realtime_input()
-            self.active_keys.add(key)
-            self._set_key(key, True)
+            with self._input_lock:
+                self._check_action_available()
+                self.active_keys.add(key)
+                self._set_key(key, True)
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = inputs.move_mouse(x, y)
-            if result is False or result is None:
-                raise RuntimeError("Input mouse movement failed")
-            self._confine_pointer()
+            with self._input_lock:
+                self._check_action_available()
+                result = inputs.move_mouse(x, y)
+                if result is False or result is None:
+                    raise RuntimeError("Input mouse movement failed")
+                self._confine_pointer()
         if wheel:
             self._check_realtime_input()
-            result = inputs.scroll(clicks=int(wheel))
-            if result is False or result is None:
-                raise RuntimeError("Input mouse wheel failed")
+            with self._input_lock:
+                self._check_action_available()
+                result = inputs.scroll(clicks=int(wheel))
+                if result is False or result is None:
+                    raise RuntimeError("Input mouse wheel failed")
         # Each slice gets its own duration. Scheduler lateness must not abort
         # the batch or squeeze its remaining slices into an expired deadline.
         deadline = (started + self.action_duration
@@ -530,22 +568,28 @@ class GeneralGameEnv(gym.Env):
 
     def _release_keys(self, keys):
         failures = {}
-        for key in list(keys):
-            for _ in range(3):
-                try:
-                    if self._set_key(key, False) is False:
-                        raise RuntimeError(f"Input release failed for {key!r}")
-                except Exception as exc:
-                    failures[key] = exc
-                else:
-                    self.active_keys.discard(key)
-                    failures.pop(key, None)
-                    break
+        with self._input_lock:
+            for key in list(keys):
+                for _ in range(3):
+                    try:
+                        if self._set_key(key, False) is False:
+                            raise RuntimeError(f"Input release failed for {key!r}")
+                    except Exception as exc:
+                        failures[key] = exc
+                    else:
+                        self.active_keys.discard(key)
+                        failures.pop(key, None)
+                        break
         if failures:
             raise RuntimeError(f"Failed to release inputs: {', '.join(sorted(failures))}") from next(iter(failures.values()))
 
     def _execute_no_op_action(self):
         self._release_keys(self.active_keys)
+
+    def release_session_inputs(self):
+        with self._input_lock:
+            self._input_revision += 1
+            self._execute_no_op_action()
 
 
     def close(self):

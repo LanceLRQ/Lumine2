@@ -30,3 +30,6 @@ class InterruptibleModel:
 
     def complete(self, messages, **kwargs):
         return self.stop.call(self.client.complete, messages, **kwargs)
+
+    def complete_stream(self, messages, **kwargs):
+        return self.stop.call(self.client.complete_stream, messages, **kwargs)

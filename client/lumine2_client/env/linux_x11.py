@@ -9,7 +9,7 @@ import ctypes
 import os
 import threading
 
-from lumine2_client.env.linux_input import KEY_F12, KEY_LEFTCTRL, KEY_RIGHTCTRL
+from lumine2_client.env.linux_input import KEY_F9, KEY_F12, KEY_LEFTCTRL, KEY_RIGHTCTRL
 
 _CLIENT_MESSAGE = 33
 _SUBSTRUCTURE_MASK = (1 << 19) | (1 << 20)  # SubstructureNotify | SubstructureRedirect
@@ -245,7 +245,7 @@ class Display:
             self._check()
             return bool(sent)
 
-    def stop_chord_pressed(self):
+    def stop_chord_pressed(self, *, include_pause=False):
         """Ctrl+F12 as the X server sees it: globally on X11, and under XWayland
         only while an X11 window has keyboard focus."""
         keys = ctypes.create_string_buffer(32)
@@ -258,7 +258,11 @@ class Display:
             keycode = code + _X_KEYCODE_OFFSET
             return keys.raw[keycode >> 3] & (1 << (keycode & 7))
 
-        return bool((down(KEY_LEFTCTRL) or down(KEY_RIGHTCTRL)) and down(KEY_F12))
+        ctrl = down(KEY_LEFTCTRL) or down(KEY_RIGHTCTRL)
+        stop = bool(ctrl and down(KEY_F12))
+        if include_pause:
+            return stop, bool(ctrl and down(KEY_F9))
+        return stop
 
     def monitors(self):
         """Monitor rectangles (x, y, width, height), primary first."""

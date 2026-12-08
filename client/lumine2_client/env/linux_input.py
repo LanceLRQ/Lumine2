@@ -25,7 +25,7 @@ EV_SYN, EV_KEY, EV_REL = 0x00, 0x01, 0x02
 SYN_REPORT = 0
 REL_X, REL_Y, REL_WHEEL = 0x00, 0x01, 0x08
 BUS_VIRTUAL = 0x06
-KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_F12 = 29, 97, 88
+KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_F9, KEY_F12 = 29, 97, 67, 88
 MOUSE_BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
 
 # Linux key codes (linux/input-event-codes.h) for the names in windows_input.
@@ -300,9 +300,9 @@ def open_keyboards():
     return keyboards
 
 
-def stop_chord_pressed(keyboards):
-    """Report Ctrl+F12 across the given keyboards; unplugged ones are dropped."""
-    ctrl = f12 = False
+def stop_chord_pressed(keyboards, *, include_pause=False):
+    """Report Ctrl+F12 and optionally Ctrl+F9 across the given keyboards."""
+    ctrl = f12 = f9 = False
     for fd in list(keyboards):
         keys = bytearray(_KEY_BITMAP_BYTES)
         try:
@@ -313,6 +313,10 @@ def stop_chord_pressed(keyboards):
             continue
         ctrl = ctrl or _bit(keys, KEY_LEFTCTRL) or _bit(keys, KEY_RIGHTCTRL)
         f12 = f12 or _bit(keys, KEY_F12)
+        if include_pause:
+            f9 = f9 or _bit(keys, KEY_F9)
+    if include_pause:
+        return ctrl and f12, ctrl and f9
     return ctrl and f12
 
 

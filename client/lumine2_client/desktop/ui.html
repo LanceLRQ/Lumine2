@@ -1,0 +1,836 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Lumine2 · 桌面控制台</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101316;
+        --panel: #181c20;
+        --line: #353c42;
+        --dim: #abb6bf;
+        --ink: #edf2f4;
+        --mint: #9be7b3;
+        --focus: #8bc6ff;
+        --target: 2rem;
+        font:
+          15px/1.5 'Inter',
+          'Microsoft YaHei UI',
+          'PingFang SC',
+          system-ui,
+          sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        min-height: 100dvh;
+      }
+      main,
+      header {
+        width: min(86rem, 100%);
+        margin-inline: auto;
+        padding-inline: clamp(1rem, 3vw, 3rem);
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding-block: 1.1rem;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand,
+      .actions,
+      .line,
+      .section-head,
+      .switches {
+        display: flex;
+        align-items: center;
+        gap: 0.6rem;
+        flex-wrap: wrap;
+      }
+      .brand {
+        font-size: 1.18rem;
+        font-weight: 750;
+        letter-spacing: 0.02em;
+      }
+      .mark {
+        width: 1.2rem;
+        height: 1.35rem;
+        display: inline-block;
+        background: var(--mint);
+        clip-path: polygon(46% 0, 95% 0, 53% 60%, 91% 60%, 60% 100%, 0 100%);
+      }
+      main {
+        container: console / inline-size;
+        padding-bottom: 2rem;
+      }
+      .title {
+        display: flex;
+        align-items: center;
+        gap: 0.9rem;
+        margin: 1.65rem 0 1rem;
+      }
+      .badge {
+        border: 1px solid var(--line);
+        border-radius: 2rem;
+        padding: 0.15rem 0.65rem;
+        font-size: 0.8rem;
+        color: var(--dim);
+      }
+      .badge[data-active='true'] {
+        color: var(--mint);
+        border-color: #477758;
+      }
+      .dim,
+      small,
+      dt {
+        color: var(--dim);
+      }
+      small {
+        font-size: 0.82rem;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      dl,
+      dd {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(1.5rem, 1.2rem + 1vw, 2rem);
+        letter-spacing: -0.04em;
+      }
+      h2 {
+        font-size: 1.08rem;
+      }
+      h3 {
+        font-size: 0.87rem;
+        color: var(--dim);
+        font-weight: 550;
+      }
+      h1,
+      h2 {
+        text-wrap: balance;
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+        gap: 1rem;
+        align-items: start;
+      }
+      .stack {
+        display: grid;
+        gap: 1rem;
+      }
+      .panel {
+        border: 1px solid var(--line);
+        border-radius: 0.7rem;
+        background: var(--panel);
+        padding: 1.15rem;
+      }
+      .section-head {
+        justify-content: space-between;
+        margin-bottom: 0.85rem;
+      }
+      .field {
+        display: grid;
+        gap: 0.38rem;
+        margin-bottom: 0.8rem;
+        min-width: 0;
+      }
+      .field > span,
+      .field > label {
+        font-size: 0.86rem;
+        color: var(--dim);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0 0.8rem;
+      }
+      label.check {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        min-height: var(--target);
+        cursor: pointer;
+        font-size: 0.87rem;
+      }
+      input,
+      select,
+      textarea,
+      button {
+        font: inherit;
+        border-radius: 0.34rem;
+        color: var(--ink);
+        min-height: var(--target);
+      }
+      input:not([type='checkbox']),
+      select,
+      textarea {
+        width: 100%;
+        min-width: 0;
+        background: #111518;
+        border: 1px solid #465159;
+        padding: 0.42rem 0.6rem;
+      }
+      textarea {
+        resize: vertical;
+        min-height: 4.2rem;
+      }
+      input[type='checkbox'] {
+        accent-color: var(--mint);
+        margin: 0;
+        min-height: 0;
+        width: 1rem;
+        height: 1rem;
+      }
+      button,
+      summary {
+        cursor: pointer;
+      }
+      button {
+        background: #23292e;
+        border: 1px solid #434d54;
+        padding: 0.35rem 0.75rem;
+        font-size: 0.87rem;
+      }
+      button:enabled:hover {
+        border-color: #7e8f99;
+      }
+      button.primary {
+        font-weight: 700;
+        background: var(--mint);
+        color: #102519;
+        border-color: var(--mint);
+      }
+      button:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+      button.danger:enabled {
+        color: #ffb8ae;
+      }
+      a {
+        color: var(--mint);
+      }
+      :focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 3px;
+      }
+      .actions {
+        gap: 0.5rem;
+      }
+      .line > *:first-child {
+        flex: 1 1 10rem;
+      }
+      .line > button {
+        flex: none;
+      }
+      details {
+        border-top: 1px solid var(--line);
+        margin-block: 0.8rem;
+        padding-top: 0.6rem;
+      }
+      summary {
+        min-height: var(--target);
+        color: var(--dim);
+        font-size: 0.88rem;
+      }
+      details[open] > summary {
+        margin-bottom: 0.6rem;
+      }
+      .switches {
+        gap: 0.4rem 1rem;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        padding-block: 0.3rem 1rem;
+        border-bottom: 1px solid var(--line);
+        gap: 0.6rem;
+      }
+      .metrics dt {
+        font-size: 0.8rem;
+      }
+      .metrics dd {
+        font:
+          600 clamp(1.05rem, 0.85rem + 1vw, 1.52rem)/1.55 'IBM Plex Mono',
+          ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      .metrics dd[data-set='true'] {
+        color: var(--mint);
+      }
+      .readout {
+        display: grid;
+        grid-template-columns: 5.7rem minmax(0, 1fr);
+        gap: 0.5rem;
+        font-size: 0.88rem;
+        padding-top: 0.8rem;
+      }
+      .readout dd,
+      #thought,
+      #logs,
+      #notice,
+      #health-info {
+        overflow-wrap: anywhere;
+      }
+      .mono,
+      #logs,
+      kbd {
+        font-family: 'IBM Plex Mono', ui-monospace, monospace;
+      }
+      #thought {
+        margin-top: 0.4rem;
+        white-space: pre-wrap;
+        padding: 0.6rem 0.8rem;
+        border-inline-start: 2px solid #618d73;
+        background: #13181a;
+        max-height: 13rem;
+        overflow: auto;
+      }
+      #logs {
+        background: #111518;
+        padding: 0.65rem 0.8rem;
+        white-space: pre-wrap;
+        max-height: 10rem;
+        overflow: auto;
+        color: #c8d3da;
+        font-size: 0.81rem;
+      }
+      #notice {
+        color: #ffbcaf;
+        margin: 0.6rem 0;
+      }
+      #health-info {
+        margin-top: 0.55rem;
+        font-size: 0.85rem;
+        color: var(--mint);
+      }
+      .shortcuts {
+        display: flex;
+        gap: 0.9rem;
+        flex-wrap: wrap;
+        margin-top: 0.75rem;
+        color: var(--dim);
+        font-size: 0.81rem;
+      }
+      kbd {
+        color: var(--ink);
+        font-size: 0.8rem;
+      }
+      .share {
+        margin-top: 0.5rem;
+      }
+      #reason {
+        color: var(--dim);
+        font-size: 0.8rem;
+      }
+      .thought-group {
+        margin-top: 0.9rem;
+      }
+      [hidden],
+      :empty:is(#notice, #health-info) {
+        display: none !important;
+      }
+      @container console (max-width:47rem) {
+        .layout {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      @container console (max-width:27rem) {
+        .grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .panel {
+          padding: 0.85rem;
+        }
+        .metrics {
+          gap: 0.3rem;
+        }
+        .metrics dt {
+          font-size: 0.75rem;
+        }
+      }
+      @media (pointer: coarse) {
+        :root {
+          --target: 44px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <i class="mark" aria-hidden="true"></i>
+        Lumine2
+      </div>
+      <small id="connection" role="status">正在连接控制台</small>
+    </header>
+    <main>
+      <div class="title">
+        <h1>桌面控制台</h1>
+        <span class="badge" id="status" role="status">连接中</span>
+      </div>
+      <p id="notice" role="alert"></p>
+      <div class="layout">
+        <div class="stack">
+          <section class="panel" aria-labelledby="session-head">
+            <div class="section-head">
+              <h2 id="session-head">游戏会话</h2>
+              <button type="button" id="scan">刷新窗口</button>
+            </div>
+            <form id="session-form">
+              <label class="field">
+                <span>游戏提示词</span>
+                <select id="game" required></select>
+              </label>
+              <label class="field">
+                <span>从游戏窗口选择进程</span>
+                <select id="windows">
+                  <option value="">手动输入进程名</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>进程名</span>
+                <input id="process_name" placeholder="YuanShen.exe" spellcheck="false" />
+              </label>
+              <p id="privilege" hidden>游戏窗口已提权。请在桌面设置中以管理员身份重启控制台。</p>
+              <label class="field">
+                <span>任务指令</span>
+                <textarea id="instruction" required rows="2"></textarea>
+              </label>
+              <div id="edit-instruction" hidden class="field">
+                <label for="mode">更新方式</label>
+                <div class="line">
+                  <select id="mode">
+                    <option value="reset_context">替换指令并重置上下文</option>
+                    <option value="nudge">临时提醒，保留上下文</option>
+                  </select>
+                  <button id="send-instruction" type="button">发送指令</button>
+                </div>
+              </div>
+              <details>
+                <summary>会话参数</summary>
+                <div class="grid">
+                  <label class="field">
+                    <span>输入分辨率</span>
+                    <select id="frame_size">
+                      <option value="dynamic">动态调整</option>
+                      <option value="auto">自动（原始尺寸优先）</option>
+                      <option>1280x720</option>
+                      <option>960x540</option>
+                      <option>864x480</option>
+                      <option>640x360</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>动作衔接</span>
+                    <select id="action_continuity">
+                      <option value="adaptive">自适应</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>鼠标接管时长（毫秒）</span>
+                    <input id="user_mouse_pause_ms" type="number" min="0" max="60000" step="1" required />
+                  </label>
+                  <label class="field">
+                    <span>启动倒计时（秒）</span>
+                    <input id="start_delay" type="number" min="0" max="600" step="1" required />
+                  </label>
+                </div>
+                <div class="section-head">
+                  <label class="check">
+                    <input id="stream_actions" type="checkbox" />
+                    流式动作
+                  </label>
+                  <button id="save" type="button">保存会话设置</button>
+                </div>
+              </details>
+              <div class="actions">
+                <button type="submit" class="primary" id="start">启动会话</button>
+                <button type="button" id="pause" disabled>暂停</button>
+                <button type="button" id="stop" class="danger" disabled>停止</button>
+              </div>
+              <div class="shortcuts">
+                <span>
+                  <kbd>Ctrl + F9</kbd>
+                  暂停 / 继续
+                </span>
+                <span>
+                  <kbd>Ctrl + F12</kbd>
+                  停止
+                </span>
+              </div>
+            </form>
+          </section>
+          <section class="panel" aria-labelledby="server-head">
+            <div class="section-head"><h2 id="server-head">模型服务</h2></div>
+            <label class="field">
+              <span>服务地址</span>
+              <input type="url" id="server_url" required spellcheck="false" />
+            </label>
+            <div class="actions">
+              <button id="health">检测连接</button>
+              <button id="reset">重置服务上下文</button>
+            </div>
+            <p id="health-info" role="status"></p>
+          </section>
+        </div>
+        <div class="stack">
+          <section class="panel" aria-labelledby="telemetry-head">
+            <div class="section-head"><h2 id="telemetry-head">实时状态</h2></div>
+            <dl class="metrics">
+              <div>
+                <dt>推理 RTT</dt>
+                <dd id="rtt">—</dd>
+              </div>
+              <div>
+                <dt>首动作 TTFA</dt>
+                <dd id="ttfa">—</dd>
+              </div>
+              <div>
+                <dt>发送分辨率</dt>
+                <dd id="size">—</dd>
+              </div>
+            </dl>
+            <dl class="readout">
+              <dt>调档原因</dt>
+              <dd id="reason">—</dd>
+              <dt>键盘 / 按钮</dt>
+              <dd class="mono" id="keys">—</dd>
+              <dt>鼠标位移 / 滚轮</dt>
+              <dd class="mono" id="mouse">—</dd>
+              <dt>当前指令</dt>
+              <dd id="active-instruction">—</dd>
+            </dl>
+            <div class="thought-group">
+              <h3>最新思考 · Thought</h3>
+              <p id="thought" tabindex="0">等待模型输出</p>
+            </div>
+          </section>
+          <section class="panel" aria-labelledby="logs-head">
+            <div class="section-head"><h2 id="logs-head">运行日志</h2></div>
+            <div id="logs" tabindex="0" role="region" aria-label="运行日志内容">等待会话启动</div>
+          </section>
+          <section class="panel" aria-labelledby="desktop-head">
+            <div class="section-head">
+              <h2 id="desktop-head">桌面设置</h2>
+              <small id="rights"></small>
+            </div>
+            <div class="switches">
+              <button id="elevate" type="button" hidden>以管理员身份重启</button>
+              <label class="check">
+                <input type="checkbox" id="hud_enabled" />
+                游戏内 HUD
+              </label>
+              <label class="check">
+                <input type="checkbox" id="lan_enabled" />
+                局域网访问
+              </label>
+            </div>
+            <div id="share" hidden class="share">
+              <label class="field">
+                <span id="lan-address"></span>
+                <input id="share-url" readonly aria-label="带访问凭证的局域网地址" />
+              </label>
+              <button id="copy">复制访问链接</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+    <script>
+      'use strict';
+      const el = (id) => document.getElementById(id);
+      const labels = {
+        starting: '启动中',
+        running: '运行中',
+        paused: '已暂停',
+        stopped: '已停止',
+        stopping: '停止中',
+        thinking: '思考中',
+        mouse_takeover: '人工接管',
+        error: '出错'
+      };
+      const games = { genshin_impact: '原神', cyberpunk_2077: '赛博朋克 2077', spider_man_2: '漫威蜘蛛侠 2' };
+      const frameReasons = {
+        cold_start: '首次观测',
+        forced_thinking_next: '下一轮强制思考',
+        previous_thought: '上一轮产生思考',
+        static_ui: '画面静止',
+        scene_change: '场景切换',
+        cruise_540p: '常规运动',
+        fixed: '手动设置'
+      };
+      const fields = [
+        'server_url',
+        'game',
+        'process_name',
+        'instruction',
+        'frame_size',
+        'action_continuity',
+        'user_mouse_pause_ms',
+        'start_delay',
+        'stream_actions'
+      ];
+      let state,
+        processes = [],
+        busy = false;
+      async function request(path, body) {
+        const response = await fetch(
+          '/api/' + path,
+          body === undefined
+            ? {}
+            : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+        );
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || response.statusText);
+        return result;
+      }
+      function value(field) {
+        const item = el(field);
+        return item.type === 'checkbox'
+          ? item.checked
+          : item.type === 'number'
+            ? item.valueAsNumber
+            : item.value.trim();
+      }
+      function writeField(field, value) {
+        const item = el(field);
+        if (item.type === 'checkbox') item.checked = value;
+        else item.value = value;
+      }
+      function controls() {
+        const active = Boolean(state?.active),
+          stopping = state?.status === 'stopping';
+        el('start').disabled = busy || active || !state;
+        el('stop').disabled = !active || stopping;
+        el('pause').disabled = busy || !active || stopping;
+        el('pause').textContent = state?.status === 'paused' ? '继续' : '暂停';
+        el('reset').disabled = el('save').disabled = busy || active;
+        el('edit-instruction').hidden = !active;
+        el('send-instruction').disabled = busy || stopping;
+        for (const field of [...fields, 'windows'])
+          if (field !== 'instruction') el(field).disabled = busy || active;
+        el('health').disabled = el('scan').disabled = busy;
+      }
+      function privilege() {
+        const selected = processes[Number(el('windows').value)];
+        const target =
+          el('windows').value !== '' && selected?.process_name === el('process_name').value
+            ? selected
+            : processes.find((row) => row.process_name === el('process_name').value);
+        el('privilege').hidden = !(target?.is_elevated && state?.platform === 'win32' && !state.is_elevated);
+        el('elevate').hidden = state?.platform !== 'win32' || state.is_elevated || !state.network.can_manage;
+        el('elevate').disabled = busy || Boolean(state?.active);
+      }
+      function render(next) {
+        if (!state) {
+          el('game').replaceChildren(
+            ...next.games.map(
+              (game) =>
+                new Option(
+                  (games[game.slice(0, -3)] || game) + (game.endsWith('_en') ? '（英文）' : '（中文）'),
+                  game
+                )
+            )
+          );
+          for (const field of fields) writeField(field, next.settings[field]);
+        }
+        state = next;
+        const net = next.network;
+        el('status').textContent = labels[next.status] || next.status;
+        el('status').dataset.active = String(Boolean(next.active));
+        el('rights').textContent =
+          next.platform === 'win32' ? (next.is_elevated ? '管理员' : '标准权限') : '';
+        el('hud_enabled').checked = next.settings.hud_enabled;
+        el('hud_enabled').disabled = next.platform !== 'win32' || busy;
+        el('lan_enabled').checked = net.lan_enabled;
+        el('lan_enabled').disabled = !net.can_manage || busy;
+        el('share').hidden = !net.lan_enabled;
+        el('lan-address').textContent = '局域网地址 · ' + net.address;
+        el('share-url').value = net.share_url || '';
+        el('share-url').hidden = el('copy').hidden = !net.share_url;
+        for (const [id, key] of [
+          ['rtt', 'inference_latency_ms'],
+          ['ttfa', 'first_slice_latency_ms']
+        ]) {
+          const n = next[key];
+          el(id).textContent = Number.isFinite(n) ? Math.round(n) + ' ms' : '—';
+          el(id).dataset.set = String(Number.isFinite(n));
+        }
+        const size = next.sent_frame_size;
+        el('size').textContent = Array.isArray(size) ? size.join('×') : size || '—';
+        el('reason').textContent = frameReasons[next.frame_size_reason] || next.frame_size_reason || '—';
+        el('keys').textContent = next.keys?.length ? next.keys.join(' + ') : '—';
+        el('mouse').textContent = next.mouse?.length ? next.mouse.join(' / ') : '—';
+        el('active-instruction').textContent = next.instruction || '—';
+        el('thought').textContent = next.thought || '等待模型输出';
+        const logs = el('logs'),
+          atEnd = logs.scrollHeight - logs.clientHeight - logs.scrollTop < 3;
+        const lines = (next.logs || []).join('\n') || '等待会话启动';
+        if (logs.textContent !== lines) {
+          logs.textContent = lines;
+          if (atEnd) logs.scrollTop = logs.scrollHeight;
+        }
+        if (next.error) el('notice').textContent = next.error;
+        controls();
+        privilege();
+      }
+      async function scan() {
+        processes = (await request('processes')).processes;
+        el('windows').replaceChildren(
+          new Option(processes.length ? '选择窗口，或手动输入' : '未发现窗口，可手动输入', ''),
+          ...processes.map(
+            (row, i) =>
+              new Option(
+                row.process_name +
+                  ' · ' +
+                  row.pid +
+                  ' · ' +
+                  row.window_title +
+                  (row.is_elevated ? ' · 管理员' : ''),
+                String(i)
+              )
+          )
+        );
+        const index = processes.findIndex((row) => row.process_name === el('process_name').value);
+        el('windows').value = index >= 0 ? String(index) : '';
+        privilege();
+      }
+      async function act(fn) {
+        if (busy) return;
+        busy = true;
+        controls();
+        el('notice').textContent = '';
+        try {
+          await fn();
+        } catch (error) {
+          el('notice').textContent = error.message;
+        } finally {
+          busy = false;
+          if (state) render(state);
+          else controls();
+        }
+      }
+      for (const [id, fn] of Object.entries({
+        scan,
+        save: async () => {
+          if (!el('session-form').reportValidity() || !el('server_url').reportValidity()) return;
+          render(await request('settings', Object.fromEntries(fields.map((key) => [key, value(key)]))));
+          el('connection').textContent = '会话设置已保存';
+        },
+        health: async () => {
+          if (!el('server_url').reportValidity()) return;
+          const result = await request('server/health', { server_url: value('server_url') });
+          el('health-info').textContent = [
+            '服务在线',
+            result.gpu,
+            typeof result.reasoning === 'boolean' ? (result.reasoning ? '推理模式' : '即时模式') : '',
+            result.weight_dtype ? '权重 ' + result.weight_dtype : '',
+            result.kv_backend ? 'KV ' + result.kv_backend : '',
+            result.action_slice_streaming_supported ? '支持流式首动作' : ''
+          ]
+            .filter(Boolean)
+            .join(' · ');
+        },
+        reset: async () => {
+          if (!el('server_url').reportValidity() || !confirm('清空所选模型服务的历史上下文？')) return;
+          await request('server/reset', { server_url: value('server_url') });
+          el('health-info').textContent = '服务上下文已重置';
+        },
+        pause: async () =>
+          render(await request('session/' + (state.status === 'paused' ? 'resume' : 'pause'), {})),
+        'send-instruction': async () => {
+          if (el('instruction').reportValidity())
+            render(
+              await request('session/instruction', { instruction: value('instruction'), mode: value('mode') })
+            );
+        },
+        elevate: async () => {
+          await request('elevate', {});
+          el('connection').textContent = '正在重启';
+        },
+        copy: async () => {
+          el('share-url').select();
+          if (navigator.clipboard) await navigator.clipboard.writeText(el('share-url').value);
+          else if (!document.execCommand('copy')) el('notice').textContent = '已选中地址，请手动复制';
+        }
+      }))
+        el(id).addEventListener('click', () => act(fn));
+      el('stop').addEventListener('click', async () => {
+        el('stop').disabled = true;
+        try {
+          render(await request('session/stop', {}));
+        } catch (error) {
+          el('notice').textContent = error.message;
+          controls();
+        }
+      });
+      el('session-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!el('server_url').reportValidity()) return;
+        act(async () =>
+          render(await request('session/start', Object.fromEntries(fields.map((key) => [key, value(key)]))))
+        );
+      });
+      for (const id of ['lan_enabled', 'hud_enabled'])
+        el(id).addEventListener('change', () =>
+          act(async () => render(await request('settings', { [id]: el(id).checked })))
+        );
+      el('game').addEventListener('change', () => {
+        const game = state.game_defaults[value('game')];
+        if (game) {
+          writeField('process_name', game.process_name);
+          writeField('instruction', game.instruction);
+        }
+        const index = processes.findIndex((row) => row.process_name === el('process_name').value);
+        el('windows').value = index >= 0 ? String(index) : '';
+        privilege();
+      });
+      el('windows').addEventListener('change', () => {
+        if (value('windows') !== '')
+          writeField('process_name', processes[Number(value('windows'))].process_name);
+        privilege();
+      });
+      el('process_name').addEventListener('input', () => {
+        el('windows').value = '';
+        privilege();
+      });
+      (async () => {
+        controls();
+        try {
+          if (location.hash.length > 1) {
+            await request('access', { token: location.hash.slice(1) });
+            history.replaceState(null, '', location.pathname);
+          }
+          render(await request('state'));
+          const events = new EventSource('/api/events');
+          events.onmessage = (event) => {
+            render(JSON.parse(event.data));
+            el('connection').textContent = '控制台已连接';
+          };
+          events.onerror = () => {
+            el('connection').textContent = '连接中断，正在重连';
+          };
+          await scan();
+        } catch (error) {
+          el('notice').textContent = error.message;
+          el('connection').textContent = '连接异常';
+        }
+      })();
+    </script>
+  </body>
+</html>

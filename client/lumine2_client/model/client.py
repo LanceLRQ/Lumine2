@@ -23,11 +23,13 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter, time as wall_time
 from urllib.parse import urlsplit
 
 import orjson
 import requests
 
+from lumine2_client.model.action_protocol import IncrementalActionParser
 from lumine2_client.paths import CLIENT_ROOT
 
 _DOTENV_LOADED = False
@@ -77,6 +79,7 @@ class ModelClient:
         self._active_requests = 0
         self._closing = False
         self.server_reasoning = None
+        self.server_action_slice_streaming = None
         self.last_reasoning_context = None
         self.last_request_timing = None
 
@@ -95,7 +98,7 @@ class ModelClient:
             if self._active_requests == 0:
                 self._session.close()
 
-    def _request(self, method, url, **kwargs):
+    def _request(self, method, url, *, consume=None, **kwargs):
         # StopController may abandon its wait while requests is still blocked.
         # Never close or reuse that session until the worker has returned.
         with self._session_lock:
@@ -104,12 +107,16 @@ class ModelClient:
             self._active_requests += 1
         try:
             response = getattr(self._session, method)(url, allow_redirects=False, **kwargs)
-            if 300 <= response.status_code < 400:
-                raise requests.HTTPError(
-                    f"Model API returned HTTP {response.status_code}. Redirects are disabled. Use the final endpoint URL.",
-                    response=response,
-                )
-            return response
+            try:
+                if 300 <= response.status_code < 400:
+                    raise requests.HTTPError(
+                        f"Model API returned HTTP {response.status_code}. Redirects are disabled. Use the final endpoint URL.",
+                        response=response,
+                    )
+                return response if consume is None else consume(response)
+            finally:
+                if consume is not None:
+                    response.close()
         finally:
             with self._session_lock:
                 self._active_requests -= 1
@@ -186,6 +193,7 @@ class ModelClient:
         with config_path.open("a", encoding="utf-8") as fout:
             fout.write(json.dumps(record, ensure_ascii=False) + "\n")
         self.server_reasoning = reasoning
+        self.server_action_slice_streaming = health.get("action_slice_streaming_supported") is True
         return config
 
     def reset(self) -> None:
@@ -200,17 +208,39 @@ class ModelClient:
 
 
     def complete(self, messages: list, model=None, *, observation_index=None) -> str:
-        from time import perf_counter, time as wall_time
+        return self._complete(messages, model, observation_index)
 
+    def complete_stream(self, messages: list, model=None, *, observation_index=None, on_delta=None) -> str:
+        """Stream action slices when supported and preserve the usual complete reply."""
+        if self.server_action_slice_streaming is not False:
+            try:
+                return self._complete(messages, model, observation_index, stream=True, on_delta=on_delta)
+            except RuntimeError as exc:
+                cause = exc.__cause__
+                if not isinstance(cause, requests.HTTPError) or cause.response.status_code not in {400, 422, 501}:
+                    raise
+                detail = cause.response.text.casefold()
+                if "stream" not in detail or not any(word in detail for word in (
+                    "unsupported", "not supported", "unknown", "unexpected", "extra", "not implemented",
+                )):
+                    raise
+                self.server_action_slice_streaming = False
+        return self._complete(messages, model, observation_index, stream=False, on_delta=on_delta)
+
+    def _complete(self, messages, model, observation_index, *, stream=None, on_delta=None):
         self.last_reasoning_context = None
         self.last_request_timing = None
         payload = {
             "model": model or self.model,
             "messages": messages,
             "max_tokens": self.max_tokens,
-            "stream": False,
+            "stream": bool(stream),
         }
+        if stream:
+            payload["stream_action_slices"] = True
         headers = {"Content-Type": "application/json", **self._authorization()}
+        if stream:
+            headers["Accept"] = "text/event-stream, application/json"
         if self.reasoning_history:
             payload["include_reasoning_context"] = True
             if observation_index is not None:
@@ -227,27 +257,40 @@ class ModelClient:
         encode_ms = (perf_counter() - encode_started) * 1000
         request_id = uuid.uuid4().hex
         headers["X-Evaluation-Request-Id"] = request_id
-        try:
-            timing = {
-                "request_id": request_id,
-                "request_bytes": len(encoded_payload),
-                "request_json_encode_ms": encode_ms,
-                "request_started_at_unix": wall_time(),
-                "request_started_monotonic": perf_counter(),
-            }
-            # Publish immutable snapshots so StopController teardown never races dict mutation.
-            self.last_request_timing = dict(timing)
-            try:
-                resp = self._request("post", self.api_url, data=encoded_payload, headers=headers, timeout=self.timeout)
-            finally:
-                timing.update(
-                    response_received_at_unix=wall_time(),
-                    response_received_monotonic=perf_counter(),
-                )
-                self.last_request_timing = dict(timing)
-            resp.raise_for_status()
-            timing["response_bytes"] = len(resp.content)
-            server_timing = resp.headers.get("X-Evaluation-Timing")
+        timing = {
+            "request_id": request_id,
+            "request_bytes": len(encoded_payload),
+            "request_json_encode_ms": encode_ms,
+            "request_started_at_unix": wall_time(),
+            "request_started_monotonic": perf_counter(),
+        }
+        tracker = IncrementalActionParser() if stream is not None else None
+        streamed = False
+
+        def emit_delta(delta):
+            nonlocal tracker
+            if tracker is not None:
+                arrived = timing.get("response_received_monotonic") or perf_counter()
+                try:
+                    first_slice = bool(tracker.feed(delta))
+                except ValueError:
+                    tracker = None  # Inference validates the full model output.
+                    first_slice = False
+                if first_slice:
+                    timing.update(first_slice_received_monotonic=arrived,
+                                  first_slice_ms=(arrived - timing["request_started_monotonic"]) * 1000)
+                    self.last_request_timing = dict(timing)
+                    tracker = None
+            if on_delta is not None:
+                on_delta(delta)
+
+        def read_response(response):
+            nonlocal streamed
+            if stream and response.status_code >= 400:
+                # Preserve the error body before the streamed response closes.
+                _ = response.content
+            response.raise_for_status()
+            server_timing = response.headers.get("X-Evaluation-Timing")
             if isinstance(server_timing, str):
                 try:
                     parsed_timing = orjson.loads(server_timing)
@@ -255,10 +298,26 @@ class ModelClient:
                         timing["server_timing"] = parsed_timing
                 except ValueError:
                     pass  # Diagnostic headers must not break inference.
+            if stream and response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "text/event-stream":
+                streamed = True
+                return self._read_sse(response, timing, emit_delta)
+            content = response.content
+            timing["response_bytes"] = len(content)
             decode_started = perf_counter()
-            body = orjson.loads(resp.content)
+            body = orjson.loads(content)
             timing["response_json_decode_ms"] = (perf_counter() - decode_started) * 1000
-            self.last_request_timing = dict(timing)
+            return body
+
+        request = dict(data=encoded_payload, headers=headers, timeout=self.timeout)
+        # Publish immutable snapshots so StopController teardown never races dict mutation.
+        self.last_request_timing = dict(timing)
+        try:
+            if stream:
+                body = self._request("post", self.api_url, stream=True, consume=read_response, **request)
+            else:
+                response = self._request("post", self.api_url, **request)
+                timing.update(response_received_at_unix=wall_time(), response_received_monotonic=perf_counter())
+                body = read_response(response)
         except requests.HTTPError as exc:
             status = exc.response.status_code
             if 300 <= status < 400:
@@ -268,6 +327,10 @@ class ModelClient:
             ) from exc
         except requests.RequestException as exc:
             raise RuntimeError(f"Model API request failed: {exc}") from exc
+        finally:
+            if "response_received_monotonic" not in timing:
+                timing.update(response_received_at_unix=wall_time(), response_received_monotonic=perf_counter())
+            self.last_request_timing = dict(timing)
 
         try:
             content = body["choices"][0]["message"]["content"]
@@ -280,16 +343,82 @@ class ModelClient:
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("Model API returned an empty message")
-        if not self.reasoning_history:
-            # Instant mode: the server owns the sliding window; nothing to track here.
-            return content
-        # The server returns the sparse reasoning prefix it actually used, as
-        # text with image_ref placeholders; images live in the observation log.
-        context = body.get("reasoning_context")
-        if not isinstance(context, dict) or not isinstance(context.get("history"), list):
-            raise RuntimeError("Server must return reasoning_context.history in reasoning mode")
-        self.last_reasoning_context = context
+        if self.reasoning_history:
+            # Images in the sparse reasoning history refer back to the observation log.
+            context = body.get("reasoning_context")
+            if not isinstance(context, dict) or not isinstance(context.get("history"), list):
+                raise RuntimeError("Server must return reasoning_context.history in reasoning mode")
+            self.last_reasoning_context = context
+        if stream is not None and not streamed:
+            emit_delta(content)
         return content
+
+    @staticmethod
+    def _event_lines(response):
+        # Chunked HTTP yields each server flush. Unchunked HTTP needs short reads
+        # so a small first action doesn't wait on the next network packet.
+        chunk_size = None if "chunked" in response.headers.get("Transfer-Encoding", "").lower() else 1
+        pending = bytearray()
+        for chunk in response.iter_content(chunk_size=chunk_size):
+            lines = chunk.split(b"\n")
+            pending.extend(lines[0])
+            if len(lines) > 1:
+                yield bytes(pending)
+                yield from lines[1:-1]
+                pending = bytearray(lines[-1])
+
+    @staticmethod
+    def _read_sse(response, timing, emit_delta):
+        deltas, data = [], []
+        body = {}
+        finished = False
+        received_bytes = 0
+        for line in ModelClient._event_lines(response):
+            received_bytes += len(line) + 1
+            line = line.rstrip(b"\r")
+            if line.startswith(b"data:"):
+                data.append(line[5:].removeprefix(b" "))
+            if line or not data:
+                continue
+            event = b"\n".join(data)
+            data.clear()
+            if event == b"[DONE]":
+                finished = True
+                break
+            try:
+                packet = orjson.loads(event)
+            except ValueError as exc:
+                raise requests.ConnectionError("Model API returned an invalid SSE event") from exc
+            if not isinstance(packet, dict):
+                raise requests.ConnectionError("Model API returned an invalid SSE event")
+            if "error" in packet:
+                error = packet["error"]
+                status = error.get("code") if isinstance(error, dict) else None
+                if type(status) is int and 400 <= status < 600:
+                    failed = requests.Response()
+                    failed.status_code = status
+                    failed.encoding = "utf-8"
+                    failed._content = orjson.dumps(error)
+                    raise requests.HTTPError(response=failed)
+                raise requests.ConnectionError(f"Model API stream error: {error}")
+            if isinstance(packet.get("x_evaluation_timing"), dict):
+                timing["server_timing"] = packet["x_evaluation_timing"]
+            if "reasoning_context" in packet:
+                body["reasoning_context"] = packet["reasoning_context"]
+            choices = packet.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                choice = choices[0]
+                finished = finished or choice.get("finish_reason") is not None
+                change = choice.get("delta")
+                delta = change.get("content") if isinstance(change, dict) else None
+                if isinstance(delta, str) and delta:
+                    deltas.append(delta)
+                    emit_delta(delta)
+        timing["response_bytes"] = received_bytes
+        if not finished:
+            raise requests.ConnectionError("Model API stream ended without a completion marker")
+        body["choices"] = [{"message": {"content": "".join(deltas)}}]
+        return body
 
 
 
