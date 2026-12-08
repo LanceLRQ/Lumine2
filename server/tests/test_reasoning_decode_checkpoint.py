@@ -15,7 +15,7 @@ def load_executor_methods():
     names = {"snapshot_decode_start", "restore_decode_start", "prefill", "reset", "_reset_local"}
     executor.body = [node for node in executor.body if getattr(node, "name", None) in names]
 
-    def prefill(ids, ex, req, pixel_values, grid_thw):
+    def prefill(ids, ex, req, pixel_values, grid_thw, **kwargs):
         req.pos += ids.shape[1]
         req.rope_pos += ids.shape[1]
         ex.kv_seq.fill_(req.pos)

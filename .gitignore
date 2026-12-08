@@ -250,6 +250,7 @@ dist/
 *.pth
 *.ckpt
 models/
+docker-cache/
 checkpoints/
 logs/
 execution_data/

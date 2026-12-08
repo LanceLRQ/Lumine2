@@ -14,6 +14,24 @@ from sash.kernels.kv_backend import PagedFP8Backend, SM90ContigFP8VTBackend, mak
 
 
 class ArchProfileTests(unittest.TestCase):
+    def test_auto_weight_dtype_and_ampere_kv(self):
+        for capability in ((8, 6), (8, 9), (9, 0), (12, 0)):
+            with self.subTest(capability=capability):
+                profile = ap.resolve_arch_profile(capability, env={})
+                self.assertEqual(profile.weight_dtype, "bf16" if capability == (8, 6) else "fp8")
+        ampere = ap.resolve_arch_profile((8, 6), env={"WEIGHT_DTYPE": "fp8"})
+        self.assertEqual(ampere.weight_dtype, "fp8")
+        for cap, dtype in (((8, 6), "fp8"), ((9, 0), "bf16")):
+            profile = ap.resolve_arch_profile(cap, env={"WEIGHT_DTYPE": dtype, "FUSED_FP8_DECODE": "1"})
+            self.assertFalse(profile.fused_fp8_decode)
+        backend = make_kv_backend(ampere, 16, 4, 256, torch.bfloat16, "auto")
+        self.assertEqual(backend.kind, "contig_bf16")
+        with self.assertRaisesRegex(ValueError, "SM89"):
+            make_kv_backend(ampere, 16, 4, 256, torch.bfloat16, "fp8")
+        for supported in (False, True):
+            profile = ap.resolve_arch_profile((9, 4), env={}, is_rocm=True, supports_fp8_mm=supported)
+            self.assertEqual(profile.weight_dtype, "fp8" if supported else "bf16")
+
     def test_sm90_defaults(self):
         prof = ap.resolve_arch_profile((9, 0), sm_count=132, kv_heads=4, env={})
         self.assertEqual(prof.arch_name, "sm90")
@@ -147,7 +165,7 @@ class ArchProfileTests(unittest.TestCase):
             patch.object(ap, "is_rocm_gpu", return_value=False),
             patch.object(ap, "get_device_capability_cached", return_value=(12, 0)),
             patch.object(ap, "get_sm_count_cached", return_value=170),
-            patch.dict("os.environ", {"VIT_FP8_OPT": "1"}, clear=False),
+            patch.dict("os.environ", {"VIT_FP8_OPT": "1", "WEIGHT_DTYPE": "auto"}, clear=False),
         ):
             p120 = ap.get_arch_profile("cuda:0")
             self.assertEqual(p120.arch_name, "sm120")

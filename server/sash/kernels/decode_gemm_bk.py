@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 from sash.kernels.arch_profile import get_arch_profile, is_sm90_gpu
-from sash.kernels.kernels import fp8w_bf16a_gemm as _original, _fp8w_bf16a_kernel
+from sash.kernels.kernels import fp8w_bf16a_gemm as _original, _fp8w_bf16a_kernel, _can_triton_fp8
 
 # SM120 (RTX 5090) L2-cold tuned configs: (BLOCK_N, BLOCK_K, num_stages, num_warps)
 _CONFIGS = {
@@ -535,8 +535,9 @@ def fp8w_bf16a_gemm(x, w_fp8, w_scale):
     x2d = x.reshape(m, k).contiguous()
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
     bn, bk, stages, warps = cfg
+    w_arg = w_fp8.view(torch.uint8) if (x.is_cuda and not _can_triton_fp8(x.device) and w_fp8.dtype == torch.float8_e4m3fn) else w_fp8
     _fp8w_bf16a_kernel.fn[(triton.cdiv(n, bn),)](
-        x2d, w_fp8, w_scale.flatten(), out, m, n, k,
+        x2d, w_arg, w_scale.flatten(), out, m, n, k,
         x2d.stride(0), x2d.stride(1), w_fp8.stride(0), w_fp8.stride(1),
         out.stride(0), out.stride(1), BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk,
         num_stages=stages, num_warps=warps)

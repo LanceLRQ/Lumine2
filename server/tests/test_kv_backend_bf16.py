@@ -88,8 +88,8 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual((bf16.kind, bf16.kv_dtype_name), ("contig_bf16", "bf16"))
                 self.assertFalse(bf16.is_sm90_contig_fp8 or bf16.uses_sm120_prefill)
 
-    def test_setting_defaults_to_fp8_and_rejects_unknown_values(self):
-        self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={}), "fp8")
+    def test_setting_defaults_to_auto_and_rejects_unknown_values(self):
+        self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={}), "auto")
         self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={"KV_CACHE_DTYPE": "bf16"}), "bf16")
         for value in ("fp16", "BF16", "1"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "KV_CACHE_DTYPE"):

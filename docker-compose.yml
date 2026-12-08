@@ -1,0 +1,33 @@
+services:
+  lumine2-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lumine2-server:cu130
+    container_name: lumine2-server
+    restart: unless-stopped
+    gpus: all
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./server:/app/server
+      - ./models:/app/models:ro
+      - ./docker-cache:/app/cache
+    environment:
+      - PYTHONPATH=/app/server
+      - MODEL_PATH=/app/models/Lumine2
+      - WEIGHT_DTYPE=${WEIGHT_DTYPE:-auto}
+      - PINNED_EMBED_OFFLOAD=${PINNED_EMBED_OFFLOAD:-1}
+      - ATTENTION_BACKEND=${ATTENTION_BACKEND:-portable}
+      - KV_CACHE_DTYPE=${KV_CACHE_DTYPE:-auto}
+      - VISION_FEATURE_CACHE=${VISION_FEATURE_CACHE:-1}
+      - MAX_LEN=${MAX_LEN:-32768}
+      - SERVER_HOST=0.0.0.0
+      - PORT=8000
+      - XDG_CACHE_HOME=/app/cache/xdg
+      - HF_HOME=/app/cache/huggingface
+      - TORCH_EXTENSIONS_DIR=/app/cache/torch-extensions
+      - TRITON_CACHE_DIR=/app/cache/triton
+      - CUDA_CACHE_PATH=/app/cache/cuda
+      - TMPDIR=/app/cache/tmp
+    command: ["python", "-m", "sash.server", "--host", "0.0.0.0", "--port", "8000", "--idle-reset-secs", "3600"]

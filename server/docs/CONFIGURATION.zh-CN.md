@@ -503,10 +503,16 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">WEIGHT_<wbr>DTYPE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">投影权重精度。auto 在支持原生 FP8 MMA 的 GPU 上选择 FP8，在其他 GPU 上直载原始 BF16。Ampere 可显式选择 fp8 以节省显存。BF16 权重要求 TP_<wbr>SIZE=1。</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">注意力层 KV 缓存的数据类型。fp8 使用对应架构的 FP8 布局（SM120 等 GPU 使用分页布局，SM90 使用连续布局）；bf16 在所有 GPU 上使用连续 BF16 键值缓存，精度更高、KV 显存占用加倍，并使用 FlashAttention 解码。</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int8</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">注意力层 KV 缓存的数据类型。auto 在 SM89 之前的 NVIDIA GPU 上选择 bf16，其他设备使用 fp8。fp8 使用对应架构的 FP8 布局（SM120 等 GPU 使用分页布局，SM90 使用连续布局）；bf16 在所有 GPU 上使用连续 BF16 键值缓存，精度更高、KV 显存占用加倍，并使用 FlashAttention 解码。int8 使用连续的有符号 8 位键值缓存，每个 token 的每个 KV 头为键和值各存一个 FP32 缩放因子。</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ATTENTION_<wbr>BACKEND</code></td>
@@ -808,7 +814,7 @@ bash start.sh --port 8002 --idle-reset-secs 3600
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--idle-reset-secs S</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">10</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">300</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">空闲 S 秒后重置会话；&lt;= 0 表示禁用空闲重置。</td>
     </tr>
     <tr>

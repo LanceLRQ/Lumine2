@@ -33,7 +33,7 @@ from sash.kernels.kernels import (gemma_rms_norm, fused_add_gemma_rms_norm,
                              fp8_epilogue_scale, fused_add_rms_norm_fp8_scaled,
                              fused_silu_mul_fp8, fused_silu_mul_bf16, fused_silu_mul_fp8_scaled,
                              fused_sigmoid_mul_fp8, fused_sigmoid_mul_bf16,
-                             fused_rms_norm_gated_fp8,
+                             fused_rms_norm_gated_fp8, fused_rms_norm_gated_bf16,
                              fused_qk_norm_rope, fused_qk_norm_rope_prefill,
                              fp8_quant_tensor, fused_vit_qkv_bias_rope,
                              fused_layer_norm_fp8_tensor, gdn_prefill_preprocess,
@@ -442,10 +442,10 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.draft_ids    = idx
     w.draft_lm_fp8 = src_fp8[idx].contiguous()
-    w.draft_lm_s   = src_s[:, idx].contiguous()
+    w.draft_lm_s   = src_s[:, idx].contiguous() if src_s is not None else None
     if tp_rank == 0:
         print(f"[draft head] shortlist K={len(ids)} "
-              f"({w.draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full), "
+              f"({w.draft_lm_fp8.nbytes/1e6:.1f} MB vs {src_fp8.nbytes/1e6:.0f} MB full), "
               f"corpus coverage {meta.get('coverage', float('nan'))*100:.4f}%")
     _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank=tp_rank, tp_size=tp_size)
 
@@ -492,6 +492,11 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
         return
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.reason_draft_ids = idx
+    if src_s is None:
+        # The BF16 reasoning shortlist can be nearly as large as the LM head.
+        # Address its rows directly in the resident full table during projection.
+        print(f"[reasoning draft head] shortlist K={len(ids)} (indexed BF16 lm_head)")
+        return
     w.reason_draft_lm_fp8 = src_fp8[idx].contiguous()
     w.reason_draft_lm_s = src_s[:, idx].contiguous()
     print(f"[reasoning draft head] shortlist K={len(ids)} "
@@ -536,9 +541,19 @@ def _embed(w, ids):
 def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
+    weight_dtype = get_arch_profile(DEVICE).weight_dtype
+    bf16 = weight_dtype == "bf16"
+    if bf16 and tp_size != 1:
+        raise ValueError("WEIGHT_DTYPE=bf16 requires TP_SIZE=1")
     sd = _Checkpoint(path)
+    # Keep the existing projection slots for TP workers. A missing scale denotes
+    # original BF16 values throughout the loader, GEMMs and projection heads.
+    def native(weight):
+        return weight.to(DTYPE), None
+    pack = native if bf16 else fp8_quant_w
+    def scales(*parts): return None if bf16 else torch.cat(parts, dim=1)
     def t(key): return sd[key].to(DTYPE).to(DEVICE)
-    def q(key): return fp8_quant_w(sd[key].to(DTYPE).to(DEVICE))
+    def q(key): return pack(sd[key].to(DTYPE).to(DEVICE))
     def slice0(x):
         if tp_size == 1:
             return x
@@ -550,11 +565,12 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         n = x.shape[1] // tp_size
         return x[:, tp_rank * n : (tp_rank + 1) * n].contiguous()
     def q_row_shard(key):
-        return fp8_quant_w(slice0(sd[key]).to(DTYPE).to(DEVICE))
+        return pack(slice0(sd[key]).to(DTYPE).to(DEVICE))
     def q_col_shard(key):
-        return fp8_quant_w(slice1(sd[key]).to(DTYPE).to(DEVICE))
+        return pack(slice1(sd[key]).to(DTYPE).to(DEVICE))
 
     w        = W()
+    w.weight_dtype = weight_dtype
     w.tp_rank = tp_rank
     w.tp_size = tp_size
     if config.get_bool("PINNED_EMBED_OFFLOAD"):
@@ -567,9 +583,10 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             w.embed = t("model.language_model.embed_tokens.weight")
     else:
         w.embed = t("model.language_model.embed_tokens.weight")
+    w.pinned_embed_offload = isinstance(w.embed, PinnedBF16Embedding)
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else "model.language_model.embed_tokens.weight"
-    lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
+    lm_fp8_full, lm_s_full = pack(sd[lm_key].to(DTYPE).to(DEVICE))
     if tp_size == 2:
         v_half = VOCAB // 2
         w.lm_fp8 = lm_fp8_full[tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
@@ -591,7 +608,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
         up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
         lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
-        lw.gateup_s   = torch.cat([gate_s,   up_s  ], dim=1)
+        lw.gateup_s   = scales(gate_s, up_s)
         lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
@@ -600,7 +617,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             v_fp8, v_s = q_row_shard(ap + "v_proj.weight")
             # Merge Q/K/V into one matmul; per-column scale_b preserves individual scales.
             lw.qkv_fp8 = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
-            lw.qkv_s   = torch.cat([q_s,   k_s,   v_s  ], dim=1)
+            lw.qkv_s   = scales(q_s, k_s, v_s)
             lw.o_fp8, lw.o_s = q_col_shard(ap + "o_proj.weight")
             lw.qn = t(ap + "q_norm.weight")
             lw.kn = t(ap + "k_norm.weight")
@@ -615,12 +632,12 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             qkv_sharded = shard_gdn_qkv(
                 sd[dp + "in_proj_qkv.weight"], DN_KEY_HEADS, DN_VAL_HEADS, DN_DIM, tp_rank, tp_size
             )
-            qkv_fp8, qkv_s = fp8_quant_w(qkv_sharded.to(DTYPE).to(DEVICE))
+            qkv_fp8, qkv_s = pack(qkv_sharded.to(DTYPE).to(DEVICE))
             z_fp8,   z_s   = q_row_shard(dp + "in_proj_z.weight")
             b_fp8,   b_s   = q_row_shard(dp + "in_proj_b.weight")
             a_fp8,   a_s   = q_row_shard(dp + "in_proj_a.weight")
             lw.in_fp8 = torch.cat([qkv_fp8, z_fp8, b_fp8, a_fp8], dim=0)
-            lw.in_s   = torch.cat([qkv_s,   z_s,   b_s,   a_s  ], dim=1)
+            lw.in_s   = scales(qkv_s, z_s, b_s, a_s)
             lw.in_split = (qkv_fp8.shape[0], z_fp8.shape[0], b_fp8.shape[0])
             lw.out_fp8, lw.out_s  = q_col_shard(dp + "out_proj.weight")
         w.layers.append(lw)
@@ -638,14 +655,14 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     mk_fp8, mk_s = q_row_shard(ap + "k_proj.weight")
     mv_fp8, mv_s = q_row_shard(ap + "v_proj.weight")
     w.mtp.qkv_fp8 = torch.cat([mq_fp8, mk_fp8, mv_fp8], dim=0)
-    w.mtp.qkv_s   = torch.cat([mq_s,   mk_s,   mv_s  ], dim=1)
+    w.mtp.qkv_s   = scales(mq_s, mk_s, mv_s)
     w.mtp.o_fp8, w.mtp.o_s  = q_col_shard(ap + "o_proj.weight")
     w.mtp.qn                 = t(ap + "q_norm.weight")
     w.mtp.kn                 = t(ap + "k_norm.weight")
     mgate_fp8, mgate_s = q_row_shard(mp + "layers.0.mlp.gate_proj.weight")
     mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
     w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
-    w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
+    w.mtp.gateup_s   = scales(mgate_s, mup_s)
     w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
     w.mtp.norm               = t(mp + "norm.weight")
 
@@ -673,7 +690,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         w.vit.patch_b = sd[vp+"patch_embed.proj.bias"].to(DTYPE).to(DEVICE)
         w.vit.pos_emb = sd[vp+"pos_embed.weight"].to(DTYPE).to(DEVICE)   # [2304, hidden]
         w.vit.blocks  = []
-        qt = fp8_quant_w_tensor
+        qt = native if bf16 else fp8_quant_w_tensor
         for i in range(w.vit.depth):
             bp = vp + f"blocks.{i}."; vb = W()
             vb.n1w = t(bp+"norm1.weight"); vb.n1b = t(bp+"norm1.bias")
@@ -699,7 +716,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 vb.fc1_fp8, vb.fc1_s = qt(sd[bp+"mlp.linear_fc1.weight"].to(DEVICE)); vb.fc1_b = t(bp+"mlp.linear_fc1.bias")
                 vb.fc2_fp8, vb.fc2_s = qt(sd[bp+"mlp.linear_fc2.weight"].to(DEVICE)); vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
             pad_k = ((vb.fc2_fp8.shape[1] + 127) // 128) * 128
-            if pad_k > vb.fc2_fp8.shape[1]:
+            if not bf16 and pad_k > vb.fc2_fp8.shape[1]:
                 vb.fc2_fp8 = F.pad(vb.fc2_fp8, (0, pad_k - vb.fc2_fp8.shape[1])).contiguous()
             w.vit.blocks.append(vb)
         mp2 = vp + "merger."
@@ -731,10 +748,29 @@ class Req:
         self.rope_pos = 0
 
 # ── prefill helpers ───────────────────────────────────────────────────────────
+def _decode_linear(x, weight, scale):
+    if scale is None:
+        return F.linear(x, weight)
+    return fp8w_bf16a_gemm(x, weight, scale)
+
+
+def _prefill_uses_bf16_activations(weight_scale):
+    return weight_scale is None or (not _ARCH_PROFILE.is_rocm and _ARCH_PROFILE.capability < (8, 9))
+
+
+def _prefill_linear(x, activation_scale, weight, weight_scale, return_scaled=False):
+    if activation_scale is not None:
+        return _fp8_linear_or_raw(x, activation_scale, weight, weight_scale, raw_ok=return_scaled)
+    if weight_scale is None or x.numel() // x.shape[-1] <= 4:
+        return _decode_linear(x, weight, weight_scale)
+    # Ampere W8A16 prefill uses cuBLAS on BF16 weights and a per-output scale.
+    return F.linear(x, weight.to(x.dtype)).mul_(weight_scale.to(x.dtype))
+
+
 def attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled: bool = False):
     """kv_start: host-side cache offset for this chunk (== req.pos, prefill is eager)."""
     B, T, _ = h_fp8.shape
-    qkv = fp8_linear(h_fp8, sa, lw.qkv_fp8, lw.qkv_s)
+    qkv = _prefill_linear(h_fp8, sa, lw.qkv_fp8, lw.qkv_s)
     v   = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     ROT_HALF = ROT_DIMS // 2
     q, k, gate = fused_qk_norm_rope_prefill(
@@ -745,14 +781,17 @@ def attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scal
     q4 = q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM)
     k4 = k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     out = ex.kv_backend.prefill_attn(ex, i, q4, k4, v, kv_start)
-    out_fp8, sa2 = fused_sigmoid_mul_fp8(out.reshape(B, T, -1), gate.view(B, T, -1))
-    return _fp8_linear_or_raw(out_fp8, sa2, lw.o_fp8, lw.o_s, raw_ok=return_scaled)
+    out, gate = out.reshape(B, T, -1), gate.view(B, T, -1)
+    if sa is None:
+        return _prefill_linear(fused_sigmoid_mul_bf16(out, gate), None, lw.o_fp8, lw.o_s)
+    out_fp8, sa2 = fused_sigmoid_mul_fp8(out, gate)
+    return _prefill_linear(out_fp8, sa2, lw.o_fp8, lw.o_s, return_scaled)
 
 def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
     B, T, _ = h_fp8.shape
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner  = LOCAL_DN_VAL_HEADS * DN_DIM
-    out = fp8_linear(h_fp8, sa, lw.in_fp8, lw.in_s)
+    out = _prefill_linear(h_fp8, sa, lw.in_fp8, lw.in_s)
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
     conv, rec_in, *_ = ex.dn[i]
@@ -781,16 +820,24 @@ def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
                                         use_qk_l2norm_in_kernel=False,
                                         output_final_state=True, initial_state=rec_in)
     rec_in.copy_(state)
-    z4d   = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
-    gated_fp8, sa2 = fused_rms_norm_gated_fp8(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
-                                               z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
-    return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
+    out = out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM)
+    z = z.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM)
+    if sa is None:
+        gated = fused_rms_norm_gated_bf16(out, z, lw.normw)
+        return _prefill_linear(gated.view(B, T, v_inner), None, lw.out_fp8, lw.out_s)
+    gated_fp8, sa2 = fused_rms_norm_gated_fp8(out, z, lw.normw)
+    return _prefill_linear(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, return_scaled)
 
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
     B, T, D = x.shape
     M = B * T
     tp_ctx = getattr(ex, "tp_ctx", None)
-    if prev_down is None:
+    bf16_act = _prefill_uses_bf16_activations(lw.gateup_s)
+    if bf16_act:
+        h_fp8 = (gemma_rms_norm(x, lw.norm1) if prev_down is None else
+                 fused_add_gemma_rms_norm(x, prev_down, lw.norm1))
+        sa = None
+    elif prev_down is None:
         h_fp8, sa = fused_rms_norm_fp8(x, lw.norm1)
     elif prev_sa is not None:
         if tp_ctx is not None:
@@ -802,6 +849,16 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
 
     h_res = (attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled=True)
              if i in ATTN_LAYERS else dn_prefill(h_fp8, sa, lw, ex, i, return_scaled=True))
+
+    if bf16_act:
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(h_res)
+        h = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
+        gate, up = _prefill_linear(h, None, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+        down = _prefill_linear(fused_silu_mul_bf16(gate, up), None, lw.down_fp8, lw.down_s)
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(down)
+        return (down, None, None) if defer_down else (x + down)
 
     if isinstance(h_res, tuple):
         if tp_ctx is not None:
@@ -872,10 +929,14 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         [gemma_rms_norm(e_in, mtp.pre_fc_norm_e), gemma_rms_norm(h_in, mtp.pre_fc_norm_h)],
         dim=-1,
     )
-    cat_fp8, sa0 = fp8_quant_act(cat)
-    h_fc = fp8_linear(cat_fp8, sa0, mtp.fc_fp8, mtp.fc_s)
-    h_n1_fp8, sa1 = fused_rms_norm_fp8(h_fc, mtp.norm1)
-    qkv = fp8_linear(h_n1_fp8, sa1, mtp.qkv_fp8, mtp.qkv_s)
+    if _prefill_uses_bf16_activations(mtp.fc_s):
+        h_fc = _prefill_linear(cat, None, mtp.fc_fp8, mtp.fc_s)
+        h_n1, sa1 = gemma_rms_norm(h_fc, mtp.norm1), None
+    else:
+        cat_fp8, sa0 = fp8_quant_act(cat)
+        h_fc = fp8_linear(cat_fp8, sa0, mtp.fc_fp8, mtp.fc_s)
+        h_n1, sa1 = fused_rms_norm_fp8(h_fc, mtp.norm1)
+    qkv = _prefill_linear(h_n1, sa1, mtp.qkv_fp8, mtp.qkv_s)
     v = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM :].view(1, M, LOCAL_KV_HEADS, HEAD_DIM)
     _, k = fused_qk_norm_rope(qkv, mtp.qn, mtp.kn, c_in, s_in, Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS)
     ex.mtp_kc[:, cur : cur + M].copy_(k.view(1, M, LOCAL_KV_HEADS, HEAD_DIM))
@@ -885,7 +946,7 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         ex._mtp_seq_cpu += M
     return M
 
-def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
+def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None, *, keep_hidden_tail=0, reply_start=False):
     T = input_ids.shape[1]
     x = _embed(ex.w, input_ids)
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
@@ -934,12 +995,13 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
                  else MTP_LOCAL_MAX_CHUNK if mtp_cap is None
                  else max(0, int(mtp_cap)))
 
+    earlier_tail = [] if keep_hidden_tail > 1 and T > PREFILL_CHUNK else None
     if T <= PREFILL_CHUNK:
         rope_cos, rope_sin = (build_rope_mrope(pos_ids) if use_mrope
                               else build_rope(T, offset=req.rope_pos))
         m_keep = min(T, mtp_limit + 1) if mtp_limit > 0 and T > 1 else 1
         e_tail = x[:, -m_keep:].clone() if mtp_limit > 0 and T > 1 else None
-        x_last = _prefill_layers(x, ex, rope_cos, rope_sin, req.pos, keep_tail=m_keep)
+        x_last = _prefill_layers(x, ex, rope_cos, rope_sin, req.pos, keep_tail=max(m_keep, keep_hidden_tail))
         rc_last, rs_last = rope_cos, rope_sin
         ex.kv_seq += T
         req.pos   += T
@@ -958,7 +1020,11 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
             else:
                 m_keep = 1
             # req.pos is advanced at the end of each chunk, so it is start_pos + c0 here.
-            x_last = _prefill_layers(x_c, ex, rope_cos, rope_sin, req.pos, keep_tail=m_keep)
+            tail_rows = max(0, c1 - max(c0, T - keep_hidden_tail))
+            x_last = _prefill_layers(x_c, ex, rope_cos, rope_sin, req.pos,
+                                     keep_tail=max(m_keep, tail_rows))
+            if earlier_tail is not None and tail_rows and c1 < T:
+                earlier_tail.append(x_last[:, -tail_rows:])
             rc_last, rs_last = rope_cos, rope_sin
             ex.kv_seq += (c1 - c0)
             req.pos   += (c1 - c0)
@@ -976,9 +1042,13 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
             ex, e_tail, x_last[:, -m_keep:, :], rc_last[-m_keep:], rs_last[-m_keep:], mtp_limit,
         )
 
-    hidden_last = gemma_norm(x_last[:, -1:, :], ex.w.norm)   # [B, 1, HIDDEN]
+    tail = x_last[:, -max(1, keep_hidden_tail):]
+    if earlier_tail:
+        tail = torch.cat([*earlier_tail, tail], dim=1)
+    hidden = gemma_norm(tail, ex.w.norm)
+    hidden_last = hidden[:, -1:] if keep_hidden_tail > 1 else hidden
     if skip_lm_head:
-        return hidden_last, None
+        return hidden, None
     # Only compute lm_head for the last token — avoids [T, VOCAB] tensor at long context.
     tp_ctx = getattr(ex, "tp_ctx", None)
     if tp_ctx is not None:
@@ -988,15 +1058,19 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
             full = torch.empty((1, 1, VOCAB), dtype=DTYPE, device=hidden_last.device)
             full[..., :v_half].copy_(half)
             tp_ctx.gather_vocab_half_bf16(full, 1, v_half)
-            return hidden_last, full
+            return hidden, full
         tp_ctx.gather_vocab_half_bf16(half, 1, v_half)
-        return hidden_last, None
-    return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
+        return hidden, None
+    grammar = ex.action_grammar
+    if reply_start and ex.w.lm_s is None and grammar is not None and grammar.sparse_head:
+        return hidden, grammar.project_initial(hidden_last)
+    return hidden, _decode_linear(hidden_last, ex.w.lm_fp8, ex.w.lm_s)
+
 
 # ── decode helpers ────────────────────────────────────────────────────────────
 def attn_decode(h, lw, ex, i, cos, sin):
     B, T, _ = h.shape
-    qkv  = fp8w_bf16a_gemm(h, lw.qkv_fp8, lw.qkv_s)
+    qkv  = _decode_linear(h, lw.qkv_fp8, lw.qkv_s)
     gate = qkv[..., :LOCAL_Q_HEADS*2*HEAD_DIM].view(B*T, LOCAL_Q_HEADS, 2*HEAD_DIM)[..., HEAD_DIM:].reshape(B, T, -1)
     v    = qkv[..., (LOCAL_Q_HEADS*2 + LOCAL_KV_HEADS)*HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     q, k = fused_qk_norm_rope(qkv, lw.qn, lw.kn, cos, sin,
@@ -1005,7 +1079,7 @@ def attn_decode(h, lw, ex, i, cos, sin):
     k4 = k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     out = ex.kv_backend.decode_attn(ex, i, q4, k4, v, ex.kv_seq)
     gate_out = fused_sigmoid_mul_bf16(out.reshape(B, T, -1), gate)
-    res = fp8w_bf16a_gemm(gate_out, lw.o_fp8, lw.o_s)
+    res = _decode_linear(gate_out, lw.o_fp8, lw.o_s)
     if getattr(ex, "tp_ctx", None) is not None:
         ex.tp_ctx.allreduce_bf16_(res, channel="decode")
     return res
@@ -1018,7 +1092,7 @@ def dn_decode_spec_t4(h, lw, ex, i):
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
     conv, rec_in, _, _, _, _, mid0, mid1, mid2 = ex.dn[i]
-    out = fp8w_bf16a_gemm(h, lw.in_fp8, lw.in_s)
+    out = _decode_linear(h, lw.in_fp8, lw.in_s)
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
     qkv_all = causal_conv1d_t4(qkv, conv, mid0, mid1, mid2, lw.conv_w)
@@ -1032,7 +1106,7 @@ def dn_decode_spec_t4(h, lw, ex, i):
         ex.dn[i][3] = rec1
         ex.dn[i][4] = rec2
     gated = gdn_norm4_contiguous(out4, z, lw.normw)
-    res = fp8w_bf16a_gemm(gated.view(B, 4, v_inner), lw.out_fp8, lw.out_s)
+    res = _decode_linear(gated.view(B, 4, v_inner), lw.out_fp8, lw.out_s)
     if getattr(ex, "tp_ctx", None) is not None:
         ex.tp_ctx.allreduce_bf16_(res, channel="decode")
     return res
@@ -1049,9 +1123,9 @@ def layer_decode(x, prev_down, lw, ex, i, cos, sin):
     else:
         h = dn_decode_spec_t4(h, lw, ex, i)
     h2 = fused_add_gemma_rms_norm(x, h, lw.norm2)
-    gate, up = fp8w_bf16a_gemm(h2, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+    gate, up = _decode_linear(h2, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
     act = fused_silu_mul_bf16(gate, up)
-    down = fp8w_bf16a_gemm(act, lw.down_fp8, lw.down_s)
+    down = _decode_linear(act, lw.down_fp8, lw.down_s)
     if getattr(ex, "tp_ctx", None) is not None:
         ex.tp_ctx.allreduce_bf16_(down, channel="decode")
     return x, down  # return down un-added
@@ -1067,7 +1141,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    if not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
+    if w.weight_dtype == "bf16" or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
         down = None
         for i, lw in enumerate(w.layers):
             x, down = layer_decode(x, down, lw, ex, i, cos, sin)
@@ -1122,7 +1196,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
 def _mtp_attn(h, ex, cos, sin):
     B, T, _ = h.shape
     w    = ex.w
-    qkv  = fp8w_bf16a_gemm(h, w.mtp.qkv_fp8, w.mtp.qkv_s)
+    qkv  = _decode_linear(h, w.mtp.qkv_fp8, w.mtp.qkv_s)
     gate = qkv[..., :LOCAL_Q_HEADS*2*HEAD_DIM].view(B*T, LOCAL_Q_HEADS, 2*HEAD_DIM)[..., HEAD_DIM:].reshape(B, T, -1)
     v    = qkv[..., (LOCAL_Q_HEADS*2 + LOCAL_KV_HEADS)*HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     q, k = fused_qk_norm_rope(qkv, w.mtp.qn, w.mtp.kn, cos, sin,
@@ -1133,7 +1207,7 @@ def _mtp_attn(h, ex, cos, sin):
                                   cache_seqlens=ex.mtp_seq, causal=True)
     ex.mtp_seq += T
     gate_out = fused_sigmoid_mul_bf16(out.reshape(B, T, -1), gate)
-    res = fp8w_bf16a_gemm(gate_out, w.mtp.o_fp8, w.mtp.o_s)
+    res = _decode_linear(gate_out, w.mtp.o_fp8, w.mtp.o_s)
     if getattr(ex, "tp_ctx", None) is not None:
         ex.tp_ctx.allreduce_bf16_(res, channel="mtp")
     return res
@@ -1144,8 +1218,8 @@ def _mtp_body(h, ex, cos, sin):
     h_n = gemma_rms_norm(h, w.mtp.norm1)
     attn_out = _mtp_attn(h_n, ex, cos, sin)
     h_n2 = fused_add_gemma_rms_norm(h, attn_out, w.mtp.norm2)
-    gate, up = fp8w_bf16a_gemm(h_n2, w.mtp.gateup_fp8, w.mtp.gateup_s).chunk(2, dim=-1)
-    mtp_down = fp8w_bf16a_gemm(fused_silu_mul_bf16(gate, up), w.mtp.down_fp8, w.mtp.down_s)
+    gate, up = _decode_linear(h_n2, w.mtp.gateup_fp8, w.mtp.gateup_s).chunk(2, dim=-1)
+    mtp_down = _decode_linear(fused_silu_mul_bf16(gate, up), w.mtp.down_fp8, w.mtp.down_s)
     if tp_ctx is not None:
         tp_ctx.allreduce_bf16_(mtp_down, channel="mtp")
     act = fused_add_gemma_rms_norm(h, mtp_down, w.mtp.norm)
@@ -1209,7 +1283,7 @@ def _mtp_body(h, ex, cos, sin):
             action_temp=MTP_ACTION_TEMPERATURE)
     # Fixed shortlist (or full-vocab) proposals when adaptive mode is disabled.
     if w.draft_ids is not None:
-        return act, fp8w_bf16a_gemm(act, w.draft_lm_fp8, w.draft_lm_s)
+        return act, _decode_linear(act, w.draft_lm_fp8, w.draft_lm_s)
     if tp_ctx is not None:
         v_half = w.lm_fp8.shape[0]
         half = fp8w_bf16a_gemm(act, w.lm_fp8, w.lm_s)
@@ -1220,7 +1294,7 @@ def _mtp_body(h, ex, cos, sin):
             return act, full
         tp_ctx.gather_vocab_half_bf16(half, act.shape[0] * act.shape[1], v_half)
         return act, half
-    return act, fp8w_bf16a_gemm(act, w.lm_fp8, w.lm_s)
+    return act, _decode_linear(act, w.lm_fp8, w.lm_s)
 
 def _draft_sample(draft_logits, w):
     """Gumbel-sample the draft head and return a real vocabulary id as [1, 1].
@@ -1238,7 +1312,7 @@ def _mtp_fc(hidden, cur_id, ex):
     embed = _embed(w, cur_id)
     cat = torch.cat([gemma_rms_norm(embed,  w.mtp.pre_fc_norm_e),
                      gemma_rms_norm(hidden, w.mtp.pre_fc_norm_h)], dim=-1)
-    return fp8w_bf16a_gemm(cat, w.mtp.fc_fp8, w.mtp.fc_s)
+    return _decode_linear(cat, w.mtp.fc_fp8, w.mtp.fc_s)
 
 def _mtp_prefill(hidden, first_id, ex, last_pos: int):
     """Seed one draft from the actual first reply token and its prompt hidden.
@@ -1368,6 +1442,51 @@ def _vit_block(x, vb, cos, sin, vit_w):
     fused_add_bias_(x, fc2_out, vb.fc2_b)
     return x
 
+
+def _vit_encode_bf16(x, cos, sin, vit_w):
+    """Run the blocks and spatial merger with BF16 activations."""
+    from sash.kernels.vit_bf16 import fused_add_bias_layernorm_bf16, fused_bias_gelu_bf16, fused_layernorm_bf16
+
+    native = vit_w.mfc1_s is None
+    heads = vit_w.local_heads if vit_w.tp_sharded else vit_w.heads
+    tp_ctx = get_tp_ctx() if vit_w.tp_sharded else None
+
+    def linear(x, weight, scale, bias=None):
+        if native:
+            return F.linear(x, weight, bias)
+        y = F.linear(x, weight.to(x.dtype)).mul_(scale.to(x.dtype))
+        return y if bias is None else y.add_(bias)
+
+    blocks = vit_w.blocks
+    norm = fused_layernorm_bf16(x, blocks[0].n1w, blocks[0].n1b)
+    for i, vb in enumerate(blocks):
+        qkv = linear(norm, vb.qkv_fp8, vb.qkv_s)
+        q, k, v = fused_vit_qkv_bias_rope(qkv, vb.qkv_b, cos, sin, heads)
+        attn = flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
+        proj = linear(attn.reshape(x.shape[0], -1), vb.proj_fp8, vb.proj_s)
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(proj)
+        fused_add_bias_layernorm_bf16(x, proj, vb.proj_b, vb.n2w, vb.n2b,
+                                     out=norm, round_bias=native)
+        act = fused_bias_gelu_bf16(linear(norm, vb.fc1_fp8, vb.fc1_s), vb.fc1_b, round_bias=native)
+        if act.shape[1] != vb.fc2_fp8.shape[1]:
+            act = F.pad(act, (0, vb.fc2_fp8.shape[1] - act.shape[1]))
+        update = linear(act, vb.fc2_fp8, vb.fc2_s)
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(update)
+        # Write the FC2 residual and normalize it for the next block (or spatial merger).
+        if i + 1 < len(blocks):
+            next_block = blocks[i + 1]
+            weight, bias, eps = next_block.n1w, next_block.n1b, 1e-6
+        else:
+            weight, bias, eps = vit_w.mn_w, vit_w.mn_b, 1e-5
+        fused_add_bias_layernorm_bf16(x, update, vb.fc2_b, weight, bias,
+                                     out=norm, eps=eps, round_bias=native)
+    merged = norm.view(-1, vit_w.merge ** 2 * vit_w.hidden)
+    act = fused_bias_gelu_bf16(linear(merged, vit_w.mfc1_fp8, vit_w.mfc1_s), vit_w.mfc1_b)
+    return linear(act, vit_w.mfc2_fp8, vit_w.mfc2_s, vit_w.mfc2_b)
+
+
 def _vit_forward_eager(pixel_values, grid_thw, vit_w):
     M = vit_w.merge   # spatial_merge_size
 
@@ -1380,13 +1499,18 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
     for (T, H, W) in (cpu_grid if cpu_grid is not None else grid_thw.tolist()):
         n  = T * H * W
         xi = x[offset:offset + n]
+        offset += n
 
         pos = _vit_pos_embed(H, W, vit_w)
         xi  = xi.reshape(T, H * W, vit_w.hidden) + pos.unsqueeze(0)
         xi  = xi.reshape(n, vit_w.hidden)
 
         cos, sin = _vit_rope(H, W, vit_w)
-        cos = cos.repeat(T, 1); sin = sin.repeat(T, 1)
+        if T > 1:
+            cos = cos.repeat(T, 1); sin = sin.repeat(T, 1)
+        if vit_w.mfc1_s is None or (not _SUPPORTS_FP8_MM and not _ARCH_PROFILE.is_rocm):
+            outputs.append(_vit_encode_bf16(xi, cos, sin, vit_w))
+            continue
         if (
             get_arch_profile(xi.device).vit_fp8_opt
             and vit_w.hidden <= 2048
@@ -1406,9 +1530,8 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
         xi = fp8_linear_tensor(xi_fp8, sa, vit_w.mfc2_fp8, vit_w.mfc2_s) + vit_w.mfc2_b
 
         outputs.append(xi)
-        offset += n
 
-    return torch.cat(outputs, dim=0)
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
 VIT_GRAPH_MAX_SHAPES = 2
@@ -1447,10 +1570,14 @@ def vit_forward(pixel_values, grid_thw, vit_w):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             output = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
-        entry = (graph, static_pixels, output)
+        # A captured kernel keeps a device address. Keep its grid tables alive
+        # when other resolutions evict them from the eager caches.
+        _, h, w = grid[0]
+        tables = (_vit_pos_embed(h, w, vit_w), *_vit_rope(h, w, vit_w))
+        entry = (graph, static_pixels, output, tables)
         cache[key] = entry
         print(f"[ViT graph] captured grid={grid}, cached_shapes={len(cache)}", flush=True)
-    graph, static_pixels, output = entry
+    graph, static_pixels, output, _ = entry
     static_pixels.copy_(pixel_values)
     graph.replay()
     return output
@@ -1472,7 +1599,7 @@ def _target_head(hidden, ex):
             return full
         tp_ctx.gather_vocab_half_bf16(half, rows, v_half)
         return half
-    return fp8w_bf16a_gemm(hidden, ex.w.lm_fp8, ex.w.lm_s)
+    return _decode_linear(hidden, ex.w.lm_fp8, ex.w.lm_s)
 
 
 # ── executor ──────────────────────────────────────────────────────────────────
@@ -2132,13 +2259,18 @@ class GraphExecutor:
             tp2_coord.begin_warmup()
 
         try:
-            # 1) ViT target grid (1280x720 -> 44x80 patches, % 16 == 0) + unaligned eager grid (% 16 != 0).
+            # Capture 720p and, on the BF16 / Ampere path, 540p. Also warm an odd eager grid.
             if self.w.vit is not None and not getattr(self.w.vit, "tp_sharded", False):
                 patch_dim = int(self.w.vit.patch_w.shape[1])
-                pv_720 = torch.zeros((44 * 80, patch_dim), dtype=DTYPE, device=DEVICE)
-                thw_720 = torch.tensor([[1, 44, 80]], dtype=torch.long)
-                thw_720._cpu_grid = [[1, 44, 80]]
-                vit_forward(pv_720, thw_720, self.w.vit)
+                grids = [(44, 80)]
+                if self.w.weight_dtype == "bf16" or (not self.arch.is_rocm and not self.arch.supports_fp8_mm):
+                    grids.append((34, 60))
+                for h, w in grids:
+                    pv = torch.zeros((h * w, patch_dim), dtype=DTYPE, device=DEVICE)
+                    thw = torch.tensor([[1, h, w]], dtype=torch.long)
+                    thw._cpu_grid = [[1, h, w]]
+                    vit_forward(pv, thw, self.w.vit)
+                del pv
 
                 pv_odd = torch.zeros((14 * 26, patch_dim), dtype=DTYPE, device=DEVICE)
                 thw_odd = torch.tensor([[1, 14, 26]], dtype=torch.long)
@@ -2472,13 +2604,19 @@ class GraphExecutor:
         return torch.tensor([ids], dtype=torch.long, device=DEVICE)
 
     @torch.inference_mode()
-    def prefill(self, req, input_ids, pixel_values=None, grid_thw=None):
+    def prefill(self, req, input_ids, pixel_values=None, grid_thw=None, *, keep_hidden_tail=0, reply_start=False):
         """Append prompt tokens, returning logits and a deferred draft (None).
+
+        With keep_hidden_tail=K, the second result is the normalized [1,K,H] tail.
+        reply_start opts into the initial DFA distribution for a new assistant reply.
+        Continuation and analysis callers get full logits by default.
 
         First-token policy belongs to the caller. The first decode step seeds
         MTP from that exact token. Prefills that only close a turn or append more
         prompt text therefore consume no draft RNG and create no draft entries.
         """
+        if type(keep_hidden_tail) is not int or not 0 <= keep_hidden_tail <= input_ids.shape[1]:
+            raise ValueError("keep_hidden_tail must be an integer within the input token count")
         self._decode_start_checkpoint = None
         kv_fill = req.pos
         assert kv_fill + input_ids.shape[1] <= self.max_len, \
@@ -2506,8 +2644,9 @@ class GraphExecutor:
                 mtp_seq_sync=getattr(self, "_mtp_seq_cpu", None),
             )
         try:
-            hidden, logits = _prefill(input_ids, self, req, pixel_values, grid_thw)
-            self._prefill_hidden.copy_(hidden)
+            hidden, logits = _prefill(input_ids, self, req, pixel_values, grid_thw,
+                                      keep_hidden_tail=keep_hidden_tail, reply_start=reply_start)
+            self._prefill_hidden.copy_(hidden[:, -1:] if keep_hidden_tail > 1 else hidden)
             self._mtp_prefill_pos = req.pos
             self._mtp_prefill_rope_pos = req.rope_pos
             self._mtp_prefill_pending = True
@@ -2520,7 +2659,7 @@ class GraphExecutor:
             raise
         if coord is not None:
             coord.wait_prefill()
-        return logits, None
+        return logits, hidden if keep_hidden_tail else None
 
     def _ensure_mtp_prefill(self, req, first_id, draft_id):
         """Initialize once on the first real decode, including direct-step callers."""
@@ -2555,7 +2694,7 @@ class GraphExecutor:
         return draft_id
 
     @torch.inference_mode()
-    def run(self, req, tok_id, init_draft, max_new_tokens=20):
+    def run(self, req, tok_id, init_draft, max_new_tokens=20, on_tokens=None):
         """Speculative decode loop. Returns (tokens, accept_rate, n_steps)."""
         from sash.diagnostics.phase_decode_timing import DecodePhaseTimer
         phase_timer = DecodePhaseTimer(self._phase_timing_pool)
@@ -2574,6 +2713,8 @@ class GraphExecutor:
         generated = [first_tok_int]
         from sash.diagnostics.mtp_phase_metrics import PhaseMetrics
         phase_metrics = PhaseMetrics(generated[0])
+        if on_tokens is not None:
+            on_tokens([first_tok_int])
         confirm   = tok_id
         drafted   = accepted = step_count = 0
         slot_accepts = [0, 0, 0]
@@ -2619,8 +2760,12 @@ class GraphExecutor:
                         self.truncate_step(req, idx + 2)
                         self.tail_unbacked = False
                     self.last_finish_reason = "stop" if _done(generated[-1]) else "length"
+                    if on_tokens is not None:
+                        on_tokens(self._emitted_token_ids[:idx + 1])
                     _store(step_count)
                     return generated[:max_new_tokens], accepted / drafted, drafted
+            if on_tokens is not None:
+                on_tokens(self._emitted_token_ids[:len(emitted)])
             confirm = emitted[-1]
             draft   = next_draft
 

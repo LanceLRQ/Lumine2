@@ -331,27 +331,24 @@ class KernelSelfTests(unittest.TestCase):
         """Compare full dn_prefill output: original eager path vs fused-preprocess path."""
         import torch.nn.functional as F
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-        from sash.engine import (load_weights, MODEL_PATH,
+        from sash.engine import (_Checkpoint, MODEL_PATH, causal_conv1d_fn,
                            N_LAYERS, ATTN_LAYERS, HIDDEN, DTYPE, DN_KEY_HEADS,
-                           DN_VAL_HEADS, DN_DIM, DN_CONV, fp8_linear)
-        from causal_conv1d import causal_conv1d_fn
-
-        w  = load_weights(MODEL_PATH)
-        gdn_idx = [i for i in range(N_LAYERS) if i not in ATTN_LAYERS][0]
-        lw = w.layers[gdn_idx]
-
+                           DN_VAL_HEADS, DN_DIM, DN_CONV)
+        gdn_idx = next(i for i in range(N_LAYERS) if i not in ATTN_LAYERS)
+        sd = _Checkpoint(MODEL_PATH)
+        prefix = f"model.language_model.layers.{gdn_idx}.linear_attn."
+        def read(name):
+            return sd[prefix + name].to(device=_DEVICE, dtype=DTYPE)
         torch.manual_seed(3)
-        T    = 880
-        h_fp8 = torch.randn(1, T, HIDDEN, dtype=DTYPE, device=_DEVICE).to(torch.float8_e4m3fn)
-        sa    = torch.ones(T, 1, dtype=torch.float32, device=_DEVICE)
-
-        # Both paths share the same in_proj + conv output; only the preprocess differs.
-        out_proj = fp8_linear(h_fp8, sa, lw.in_fp8, lw.in_s)
-        iqkv, iz, ib = lw.in_split
-        qkv, z, b, a = out_proj.split([iqkv, iz, ib, ib], dim=-1)
+        T = 880
+        h = torch.randn(1, T, HIDDEN, dtype=DTYPE, device=_DEVICE)
+        qkv, z, b, a = [F.linear(h, read(f"in_proj_{part}.weight")) for part in ("qkv", "z", "b", "a")]
+        conv_w = read("conv1d.weight").squeeze(1)
+        A_log, dt = read("A_log"), read("dt_bias")
+        sd.close()
         qkv_inner = (DN_KEY_HEADS * 2 + DN_VAL_HEADS) * DN_DIM
         conv_st   = torch.zeros(1, DN_CONV - 1, qkv_inner, dtype=DTYPE, device=_DEVICE).permute(0, 2, 1)
-        qkv_conv  = causal_conv1d_fn(qkv.transpose(1, 2), lw.conv_w, bias=None, activation="silu",
+        qkv_conv  = causal_conv1d_fn(qkv.transpose(1, 2), conv_w, bias=None, activation="silu",
                                       initial_states=conv_st).transpose(1, 2)
         qk_inner  = DN_KEY_HEADS * DN_DIM
         v_inner   = DN_VAL_HEADS * DN_DIM
@@ -364,7 +361,7 @@ class KernelSelfTests(unittest.TestCase):
         q1 = q_raw.view(1, T, DN_KEY_HEADS, DN_DIM).repeat_interleave(ratio, dim=2)
         k1 = k_raw.view(1, T, DN_KEY_HEADS, DN_DIM).repeat_interleave(ratio, dim=2)
         beta1 = torch.sigmoid(b)
-        g1    = (-lw.A_log.float().exp() * F.softplus(a.float() + lw.dt.float())).to(DTYPE)
+        g1    = (-A_log.float().exp() * F.softplus(a.float() + dt.float())).to(DTYPE)
         out_ref, state_ref = chunk_gated_delta_rule(
             q1, k1, v.clone(), g=g1, beta=beta1,
             use_qk_l2norm_in_kernel=True, output_final_state=True, initial_state=rec_ref)
@@ -374,7 +371,7 @@ class KernelSelfTests(unittest.TestCase):
         q2, k2, g2, beta2 = gdn_prefill_preprocess(
             q_raw.reshape(1, T, DN_KEY_HEADS, DN_DIM),
             k_raw.reshape(1, T, DN_KEY_HEADS, DN_DIM),
-            b, a, lw.A_log, lw.dt, ratio=ratio)
+            b, a, A_log, dt, ratio=ratio)
         out_fus, state_fus = chunk_gated_delta_rule(
             q2, k2, v.clone(), g=g2, beta=beta2,
             use_qk_l2norm_in_kernel=False, output_final_state=True, initial_state=rec_fus)

@@ -252,7 +252,7 @@ class MtpPrefillTests(unittest.TestCase):
         )
 
         # Simulate GPU _prefill populating up to min(cap, 20) MTP entries + RoPE keys.
-        def _prefill_with_mtp(req, ids, pixel_values=None, grid_thw=None):
+        def _prefill_with_mtp(req, ids, pixel_values=None, grid_thw=None, *, reply_start=False):
             sim.prefill(req, ids, pixel_values=pixel_values, grid_thw=grid_thw)
             cap = getattr(ex, "_next_prefill_mtp_cap", None)
             add_m = 20 if cap is None else min(cap, 20)

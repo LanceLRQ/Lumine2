@@ -1,0 +1,58 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3090 (SM86, 24576 MiB)",
+  "docker_image": "lumine2-server:cu130",
+  "settings": {
+    "WEIGHT_DTYPE": "bf16",
+    "PINNED_EMBED_OFFLOAD": 1,
+    "ATTENTION_BACKEND": "portable",
+    "VISION_FEATURE_CACHE": 1,
+    "STRICT_NO_POST_WARMUP_JIT": 1,
+    "MAX_LEN": 32768
+  },
+  "results": {
+    "bf16": {
+      "kv_dtype": "bf16",
+      "kv_backend": "contig_bf16",
+      "weight_dtype": "bf16",
+      "action_slice_streaming_supported": true,
+      "post_warmup_jit_compiles": 0,
+      "post_warmup_new_specializations": 0,
+      "vram_mib": 19476,
+      "nonstream_720_p50_ms": 283.97,
+      "sse_720_ttfa_p50_ms": 261.39,
+      "sse_720_total_p50_ms": 283.07,
+      "sse_720_chunks_p50": 6.0,
+      "sse_540_ttfa_p50_ms": 181.17,
+      "sse_540_total_p50_ms": 225.33,
+      "dyn_720_total_ms": 304.12,
+      "static_hit_720_ttfa_ms": 204.39,
+      "static_hit_720_total_ms": 248.63,
+      "dyn_540_total_ms": 249.73,
+      "long_16k_kv_seq": 16331,
+      "long_16k_720_ttfa_p50_ms": 255.31,
+      "long_16k_720_total_p50_ms": 278.62
+    },
+    "int8": {
+      "kv_dtype": "int8",
+      "kv_backend": "contig_int8",
+      "weight_dtype": "bf16",
+      "action_slice_streaming_supported": true,
+      "post_warmup_jit_compiles": 0,
+      "post_warmup_new_specializations": 0,
+      "vram_mib": 18992,
+      "nonstream_720_p50_ms": 269.7,
+      "sse_720_ttfa_p50_ms": 278.92,
+      "sse_720_total_p50_ms": 331.18,
+      "sse_720_chunks_p50": 6.0,
+      "sse_540_ttfa_p50_ms": 162.76,
+      "sse_540_total_p50_ms": 184.1,
+      "dyn_720_total_ms": 270.23,
+      "static_hit_720_ttfa_ms": 191.82,
+      "static_hit_720_total_ms": 218.34,
+      "dyn_540_total_ms": 192.32,
+      "long_16k_kv_seq": 16322,
+      "long_16k_720_ttfa_p50_ms": 298.15,
+      "long_16k_720_total_p50_ms": 321.62
+    }
+  }
+}

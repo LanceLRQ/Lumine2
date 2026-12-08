@@ -150,6 +150,34 @@ def fused_add_gemma_rms_norm(
 # ══════════════════════════════════════════════════════════════════════════════
 
 _FP8MAX_TRITON = 448.0
+_CAN_TRITON_FP8_CACHE: dict[int, bool] = {}
+
+
+def _can_triton_fp8(device) -> bool:
+    if getattr(torch.version, "hip", None) is not None:
+        return True
+    if not torch.cuda.is_available():
+        return False
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cached = _CAN_TRITON_FP8_CACHE.get(idx)
+    if cached is None:
+        cached = torch.cuda.get_device_capability(idx) >= (8, 9)
+        _CAN_TRITON_FP8_CACHE[idx] = cached
+    return cached
+
+def _software_quant_fp8(x, *, rowwise=False):
+    """PyTorch implements E4M3 encoding on devices without Triton fp8e4nv."""
+    values = x.float()
+    if rowwise:
+        values = values.reshape(-1, values.shape[-1])
+        amax = values.abs().amax(dim=-1, keepdim=True)
+    else:
+        amax = values.abs().amax().reshape(1)
+    amax = amax.clamp_min(1e-12)
+    quantized = (values * (448.0 / amax)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return quantized.reshape(x.shape), amax / 448.0
+
 
 @triton.jit
 def _rms_norm_fp8_kernel(
@@ -184,6 +212,8 @@ def fused_rms_norm_fp8(
     orig_shape = x.shape
     x2d  = x.reshape(-1, orig_shape[-1])
     rows, D = x2d.shape
+    if not _can_triton_fp8(x.device):
+        return _software_quant_fp8(gemma_rms_norm(x, w, eps), rowwise=True)
     fp8_out  = torch.empty(rows, D, dtype=torch.float8_e4m3fn, device=x.device)
     scale_a  = torch.empty(rows, 1, dtype=torch.float32, device=x.device)
     BLOCK    = triton.next_power_of_2(D)
@@ -248,6 +278,8 @@ def fused_add_rms_norm_fp8(
     x2d = x.reshape(-1, D)
     r2d = r.reshape(-1, D)
     rows    = x2d.shape[0]
+    if not _can_triton_fp8(x.device):
+        return _software_quant_fp8(fused_add_gemma_rms_norm(x, r, w, eps), rowwise=True)
     fp8_out = torch.empty(rows, D, dtype=torch.float8_e4m3fn, device=x.device)
     scale_a = torch.empty(rows, 1, dtype=torch.float32, device=x.device)
     BLOCK   = triton.next_power_of_2(D)
@@ -385,6 +417,8 @@ def fused_silu_mul_fp8(
     gate2d  = gate.reshape(-1, D)
     up2d    = up.reshape(-1, D)
     rows    = gate2d.shape[0]
+    if not _can_triton_fp8(gate.device):
+        return _software_quant_fp8(torch.nn.functional.silu(gate.float()) * up.float(), rowwise=True)
     fp8_out = torch.empty(rows, D, dtype=torch.float8_e4m3fn, device=gate.device)
     scale_a = torch.empty(rows, 1, dtype=torch.float32, device=gate.device)
     BLOCK   = triton.next_power_of_2(D)
@@ -532,6 +566,8 @@ def fused_sigmoid_mul_fp8(
     out2d   = out.reshape(-1, D)
     gate2d  = gate.reshape(-1, D)
     rows    = out2d.shape[0]
+    if not _can_triton_fp8(out.device):
+        return _software_quant_fp8(out.float() * gate.float().sigmoid(), rowwise=True)
     fp8_out = torch.empty(rows, D, dtype=torch.float8_e4m3fn, device=out.device)
     scale_a = torch.empty(rows, 1, dtype=torch.float32, device=out.device)
     BLOCK   = triton.next_power_of_2(D)
@@ -578,6 +614,25 @@ def fused_sigmoid_mul_bf16(out: torch.Tensor, gate: torch.Tensor) -> torch.Tenso
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+def fused_rms_norm_gated_bf16(
+    out: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    """Per-head RMSNorm(out) * w * silu(z), returned as BF16 [tokens, H*D]."""
+    from sash.kernels.gdn_t4 import _rms_gated_t4_kernel
+
+    tokens, heads, dim = out.shape
+    # A slice of a packed projection keeps its larger token stride.
+    out = out.reshape(tokens, heads * dim)
+    z = z.reshape(tokens, heads * dim)
+    result = torch.empty(tokens, heads * dim, dtype=torch.bfloat16, device=out.device)
+    block = triton.next_power_of_2(dim)
+    _rms_gated_t4_kernel[(tokens, heads)](
+        out, z, w, result, z.stride(0), out.stride(0),
+        H=heads, D=dim, BLOCK=block, EPS=eps, num_warps=max(1, min(16, block // 64)),
+    )
+    return result
+
+
 # § 2f  Per-head RMSNorm * silu(z) + FP8 quantise  (DeltaNet output)
 # ══════════════════════════════════════════════════════════════════════════════
 #
@@ -696,6 +751,13 @@ def fused_rms_norm_gated_fp8(
     Returns: fp8_out [tokens, H*D], scale_a [tokens, 1].
     """
     tokens, H, D = out.shape
+    if not _can_triton_fp8(out.device):
+        xf = out.float()
+        zf = z.float()
+        rms_inv = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
+        normed = (xf * rms_inv).to(torch.bfloat16) * w.to(torch.bfloat16)
+        values = (normed.float() * torch.nn.functional.silu(zf)).reshape(tokens, H * D)
+        return _software_quant_fp8(values, rowwise=True)
     fp8_out = torch.empty(tokens, H * D, dtype=torch.float8_e4m3fn, device=out.device)
     scale_a = torch.empty(tokens, 1,     dtype=torch.float32,        device=out.device)
     if H <= 64 and D <= 256 and (H & (H - 1)) == 0 and (D & (D - 1)) == 0 and H * D <= 8192:
@@ -969,6 +1031,8 @@ def _fp8_quant_apply_kernel(X_ptr, Out_ptr, Amax_ptr, N,
 
 def fp8_quant_tensor(x: torch.Tensor):
     """Per-tensor FP8 quant. Returns (fp8_out, scale[1]) for tensor-wise _scaled_mm."""
+    if not _can_triton_fp8(x.device):
+        return _software_quant_fp8(x)
     flat  = x.reshape(-1)
     N     = flat.shape[0]
     out   = torch.empty(N, dtype=torch.float8_e4m3fn, device=x.device)
@@ -1015,6 +1079,9 @@ def _layer_norm_fp8_amax_kernel(
 def fused_layer_norm_fp8_tensor(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor,
                                  eps: float = 1e-6):
     """LayerNorm + per-tensor FP8 quant. Returns (fp8_out, scale[1])."""
+    if not _can_triton_fp8(x.device):
+        y = torch.nn.functional.layer_norm(x.to(torch.bfloat16), (x.shape[-1],), w.to(torch.bfloat16), b.to(torch.bfloat16), eps)
+        return _software_quant_fp8(y)
     x2d   = x.reshape(-1, x.shape[-1])
     rows, D = x2d.shape
     BLOCK = triton.next_power_of_2(D)
@@ -1157,6 +1224,11 @@ def fused_bias_gelu_fp8q(x: torch.Tensor, bias: torch.Tensor, pad_to: int = 0):
     Returns (fp8_out [N, max(D, pad_to)], scale [1] float32).
     """
     N, D    = x.shape
+    if not _can_triton_fp8(x.device):
+        y = torch.nn.functional.gelu((x.float() + bias.float()), approximate="tanh").to(torch.bfloat16)
+        if pad_to > D:
+            y = torch.nn.functional.pad(y, (0, pad_to - D))
+        return _software_quant_fp8(y)
     BLOCK_D = min(512, triton.next_power_of_2(D))
     bf16    = torch.empty(N, D, dtype=torch.bfloat16, device=x.device)
     amax    = torch.zeros(1, dtype=torch.float32, device=x.device)
@@ -1302,7 +1374,7 @@ def _fp8w_bf16a_kernel(
         w = _dq_e4m3_bf16(tl.load(
             w_base + offs_k[None, :] * stride_wk,
             mask=(offs_n[:, None] < N) & (offs_k[None, :] < K),
-            other=0.0,
+            other=0,
         ))
 
         acc = tl.dot(x, tl.trans(w), acc=acc, out_dtype=tl.float32)
@@ -1345,9 +1417,10 @@ def fp8w_bf16a_gemm(x: torch.Tensor,
     BLOCK_M = max(triton.next_power_of_2(M), 16)
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
 
+    w_arg = w_fp8.view(torch.uint8) if (x.is_cuda and not _can_triton_fp8(x.device) and w_fp8.dtype == torch.float8_e4m3fn) else w_fp8
     grid = lambda meta: (triton.cdiv(N, meta['BLOCK_N']),)
     _fp8w_bf16a_kernel[grid](
-        x2d, w_fp8, w_scale.flatten(), out,
+        x2d, w_arg, w_scale.flatten(), out,
         M, N, K,
         x2d.stride(0), x2d.stride(1),
         w_fp8.stride(0), w_fp8.stride(1),

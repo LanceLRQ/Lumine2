@@ -50,6 +50,17 @@ else:
         e=15 is a live finite exponent here and the bit trick cannot tell them
         apart.  `fp8_quant_w` clamps to +/-448 and never emits them.
         """
+        # SM < 8.9 (e.g. Ampere SM86) lacks Triton fp8e4nv; unpack uint8 e4m3fn bits directly.
+        if w.dtype == tl.uint8:
+            u = w.to(tl.uint32)
+            sign = (u & 0x80) << 8
+            exp = (u >> 3) & 0x0F
+            mant = u & 0x07
+            norm_u16 = (sign | ((exp + 120) << 7) | (mant << 4)).to(tl.uint16)
+            norm_bf16 = tl.cast(norm_u16, tl.bfloat16, bitcast=True)
+            sub_f32 = mant.to(tl.float32) * (1.0 / 512.0)
+            sub_bf16 = tl.where((u & 0x80) != 0, -sub_f32, sub_f32).to(tl.bfloat16)
+            return tl.where(exp != 0, norm_bf16, sub_bf16)
         # `mul.rn.bf16x2` requires SM90+ (Hopper/Blackwell); Ada (SM89) uses hardware e4m3->fp16->bf16.
         if not cuda_capability_geq(9, 0):
             return w.to(tl.float16).to(tl.bfloat16)

@@ -162,12 +162,19 @@ SETTINGS: tuple[Setting, ...] = (
        "Skip the startup Triton warmup (first requests will JIT-compile).",
        "跳过启动时的 Triton 预热；最初的请求将触发即时编译（JIT）。", advanced=True),
     # ── kernels and hardware ─────────────────────────────────────────────────
-    _s("KV_CACHE_DTYPE", "str", "fp8", HARDWARE,
-       "KV cache of the attention layers. fp8 uses the architecture's FP8 layout (paged on "
+    _s("WEIGHT_DTYPE", "str", "auto", HARDWARE,
+       "Projection weights. auto selects FP8 on native FP8 MMA GPUs and original BF16 elsewhere. "
+       "On Ampere, use fp8 explicitly to reduce memory. BF16 weights require TP_SIZE=1.",
+       "投影权重精度。auto 在支持原生 FP8 MMA 的 GPU 上选择 FP8，在其他 GPU 上直载原始 BF16。"
+       "Ampere 可显式选择 fp8 以节省显存。BF16 权重要求 TP_SIZE=1。",
+       choices=("auto", "fp8", "bf16")),
+    _s("KV_CACHE_DTYPE", "str", "auto", HARDWARE,
+       "auto selects bf16 on pre-SM89 NVIDIA GPUs and fp8 elsewhere. fp8 uses the architecture's FP8 layout (paged on "
        "SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values "
-       "on any GPU: higher precision, twice the KV memory, FlashAttention decode.",
-       "注意力层 KV 缓存的数据类型。fp8 使用对应架构的 FP8 布局（SM120 等 GPU 使用分页布局，SM90 使用连续布局）；bf16 在所有 GPU 上使用连续 BF16 键值缓存，精度更高、KV 显存占用加倍，并使用 FlashAttention 解码。",
-       choices=("fp8", "bf16")),
+       "on any GPU: higher precision, twice the FP8 KV memory, FlashAttention decode. "
+       "int8 stores contiguous signed keys and values with a separate FP32 scale per token and KV head.",
+       "注意力层 KV 缓存的数据类型。auto 在 SM89 之前的 NVIDIA GPU 上选择 bf16，其他设备使用 fp8。fp8 使用对应架构的 FP8 布局（SM120 等 GPU 使用分页布局，SM90 使用连续布局）；bf16 在所有 GPU 上使用连续 BF16 键值缓存，精度更高、KV 显存占用加倍，并使用 FlashAttention 解码。int8 使用连续的有符号 8 位键值缓存，每个 token 的每个 KV 头为键和值各存一个 FP32 缩放因子。",
+       choices=("auto", "fp8", "bf16", "int8")),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper), fa2, or portable (PyTorch SDPA / Triton). Default: portable on ROCm, fa3 on SM90, fa2 elsewhere (portable if flash-attn is absent).",
        "预填充注意力后端，可选 fa3（Hopper）、fa2 或 portable（PyTorch SDPA / Triton）。默认在 ROCm 上使用 portable，在 SM90 上使用 fa3，在其他 GPU 上使用 fa2（未安装 flash-attn 时回退为 portable）。",
@@ -415,7 +422,7 @@ _DOC_CLI_FLAGS = (
     ("--port", "8000", "Listen port.", "监听端口。"),
     ("--log-file PATH", "server.jsonl",
      "Structured JSONL log path; entries are appended.", "结构化 JSONL 日志路径，以追加方式写入。"),
-    ("--idle-reset-secs S", "10",
+    ("--idle-reset-secs S", "300",
      "Reset the session after S seconds of inactivity; <= 0 disables idle resets.",
      "空闲 S 秒后重置会话；<= 0 表示禁用空闲重置。"),
     ("--stateless", "off",

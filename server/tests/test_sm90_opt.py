@@ -284,7 +284,9 @@ class SM90OptTests(unittest.TestCase):
         cos_g = torch.nn.functional.cosine_similarity(out_g.float().flatten(), ref_g.float().flatten(), dim=0).item()
         self.assertGreater(cos_g, 0.9999)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.cuda.is_available() and
+                         (torch.version.hip is not None or torch.cuda.get_device_capability() >= (8, 9)),
+                         "requires Triton E4M3 support")
     def test_contig_slide_all_fp8_vt_bit_exact_and_20_slide_drift(self):
         import math
         from sash.kernels.sm90_fp8_kv import sm90_contig_slide_all_fp8_vt
@@ -365,7 +367,9 @@ class SM90OptTests(unittest.TestCase):
         kl = (p_bf * (torch.log(p_bf.clamp(min=1e-12)) - torch.log(p_f8.clamp(min=1e-12)))).sum(dim=-1).mean().item()
         self.assertLess(kl, 5e-4)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.cuda.is_available() and
+                         (torch.version.hip is not None or torch.cuda.get_device_capability() >= (8, 9)),
+                         "requires Triton E4M3 support")
     def test_sm90_vit_blocks_forward_parity_and_cuda_graph(self):
         patcher = patch.dict("os.environ", {}, clear=False)
         patcher.start()

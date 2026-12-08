@@ -125,7 +125,11 @@ class DeviceActionGrammar:
             self.ids = torch.as_tensor(compiled.action_token_ids.copy(), dtype=torch.long, device=device)
             if weights.lm_fp8.shape[0] == self.vocab:
                 self.short_w = weights.lm_fp8.index_select(0, self.ids).contiguous()
-                self.short_s = weights.lm_s.reshape(-1).index_select(0, self.ids).contiguous()
+                if weights.lm_s is None:
+                    self.short_s = None
+                    self.initial_w = weights.lm_fp8.index_select(0, self.initial_ids)
+                else:
+                    self.short_s = weights.lm_s.reshape(-1).index_select(0, self.ids).contiguous()
             else:
                 # TP2 sharded lm_head: gather the small 473-row action union from temporary CPU copy.
                 lm_cpu = getattr(weights, '_lm_fp8_cpu', None)
@@ -141,6 +145,13 @@ class DeviceActionGrammar:
     def reset(self):
         self.state.fill_(self.compiled.initial_state)
         self.invalid_commit.zero_()
+
+    def project_initial(self, hidden):
+        """Exact BF16 prefill logits for a known initial DFA state."""
+        legal = torch.nn.functional.linear(hidden, self.initial_w)
+        logits = hidden.new_full((*hidden.shape[:-1], self.vocab), -1e30)
+        logits.index_copy_(-1, self.initial_ids, legal)
+        return logits
 
     def scan(self, tokens):
         states = torch.empty(4, dtype=torch.int32, device=tokens.device)

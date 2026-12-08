@@ -129,7 +129,7 @@ class _NumericSim:
             conv.mul_(0.9).add_(float(token_id) * 0.01 + layer_idx * 0.1)
             rec_in.mul_(0.95).add_(float(token_id) * 0.001 + layer_idx * 0.05)
 
-    def prefill(self, req, ids, pixel_values=None, grid_thw=None):
+    def prefill(self, req, ids, pixel_values=None, grid_thw=None, *, reply_start=False):
         toks = ids[0].tolist()
         for tok in toks:
             pos = req.pos
@@ -580,7 +580,7 @@ class SashWorkflowTests(_WorkflowHarness, unittest.TestCase):
         # Upgrade simulator to apply real M-RoPE compression for contiguous IMAGE_PAD_ID spans (n=4 -> span=2).
         orig_prefill = self.sim.prefill
 
-        def compressed_prefill(req, ids, pixel_values=None, grid_thw=None):
+        def compressed_prefill(req, ids, pixel_values=None, grid_thw=None, *, reply_start=False):
             toks = ids[0].tolist()
             grid_iter = iter(getattr(grid_thw, "_cpu_grid", []) or [])
             idx = 0

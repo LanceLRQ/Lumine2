@@ -503,10 +503,16 @@ KV cache precision, attention backends and architecture-specific kernel switches
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">WEIGHT_<wbr>DTYPE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Projection weights. auto selects FP8 on native FP8 MMA GPUs and original BF16 elsewhere. On Ampere, use fp8 explicitly to reduce memory. BF16 weights require TP_<wbr>SIZE=1.</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV cache of the attention layers. fp8 uses the architecture&#x27;s FP8 layout (paged on SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values on any GPU: higher precision, twice the KV memory, FlashAttention decode.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int8</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">auto selects bf16 on pre-SM89 NVIDIA GPUs and fp8 elsewhere. fp8 uses the architecture&#x27;s FP8 layout (paged on SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values on any GPU: higher precision, twice the FP8 KV memory, FlashAttention decode. int8 stores contiguous signed keys and values with a separate FP32 scale per token and KV head.</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ATTENTION_<wbr>BACKEND</code></td>
@@ -808,7 +814,7 @@ bash start.sh --port 8002 --idle-reset-secs 3600
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--idle-reset-secs S</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">10</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">300</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Reset the session after S seconds of inactivity; &lt;= 0 disables idle resets.</td>
     </tr>
     <tr>

@@ -14,6 +14,10 @@ def _has_cuda():
     return torch.cuda.is_available()
 
 
+def _has_triton_fp8():
+    return _has_cuda() and (torch.version.hip is not None or torch.cuda.get_device_capability() >= (8, 9))
+
+
 def _has_sm120_fmha():
     if (
         not _has_cuda()
@@ -117,7 +121,7 @@ class PagedKVKernelTests(unittest.TestCase):
         dev = torch.device("cuda")
         max_len, kvh, dim = pkv.PAGE_SIZE * 6, 4, 256
         cos_sin_cache = {rc: _spin_factors(rc, device=dev) for rc in (41, 17, 0)}
-        for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+        for dtype in ((torch.float8_e4m3fn, torch.bfloat16) if _has_triton_fp8() else (torch.bfloat16,)):
             for offset, seq, drop, rope_count in ((0, 620, 177, 41), (19, 710, 260, 17), (19, 710, 260, 0)):
                 with self.subTest(dtype=dtype, offset=offset, drop=drop, rope=rope_count):
                     cos_c, sin_c = cos_sin_cache[rope_count]
@@ -152,7 +156,7 @@ class PagedKVKernelTests(unittest.TestCase):
         dev = torch.device("cuda")
         max_len, kvh, dim, n_layers = pkv.PAGE_SIZE * 6, 4, 256, 3
         cos_sin_cache = {rc: _spin_factors(rc, device=dev) for rc in (41, 17, 0)}
-        for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+        for dtype in ((torch.float8_e4m3fn, torch.bfloat16) if _has_triton_fp8() else (torch.bfloat16,)):
             for offset, seq, drop, rope_count in ((0, 620, 177, 41), (19, 710, 260, 17), (19, 710, 260, 0), (19, 710, 0, 17)):
                 with self.subTest(dtype=dtype, offset=offset, drop=drop, rope=rope_count):
                     ref_kv, paged_kv = {}, {}
@@ -212,7 +216,7 @@ class PagedKVKernelTests(unittest.TestCase):
                 out[0, offset:seq, :, :64] = rot
             return out
 
-        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        for dtype in ((torch.bfloat16, torch.float8_e4m3fn) if _has_triton_fp8() else (torch.bfloat16,)):
             for num_warps in (2, 4, 8):
                 with self.subTest(kernel="paged_slide_all", dtype=dtype, num_warps=num_warps):
                     torch.manual_seed(30)
@@ -319,7 +323,7 @@ class PagedKVKernelTests(unittest.TestCase):
                     self.assertTrue(torch.equal(_raw_bits(live_kv[layer][0][:, :, :new_seq, :]), _raw_bits(rk[:, :, :new_seq, :])))
                     self.assertTrue(torch.equal(_raw_bits(live_kv[layer][1][:, :, :, :new_seq]), _raw_bits(rv[:, :, :, :new_seq])))
 
-    @unittest.skipUnless(_has_cuda(), "CUDA required")
+    @unittest.skipUnless(_has_triton_fp8(), "Triton E4M3 KV requires SM89+ or ROCm")
     def test_fused_decode_attn_fp8_paged_bit_exact(self):
         from sash.kernels import paged_kv as pkv
         from sash.kernels.kernels import fused_decode_attn

@@ -552,7 +552,7 @@ class ActionRetryTests(unittest.TestCase):
                         self.set_action_only = Mock()
                         self.resets = 0
 
-                    def prefill(self, req, ids, pixel_values=None, grid_thw=None):
+                    def prefill(self, req, ids, pixel_values=None, grid_thw=None, *, reply_start=False):
                         n = int(ids.shape[1])
                         req.pos += n
                         req.rope_pos += n

@@ -1,7 +1,7 @@
 """Opt-in, bounded image preprocessing and vision-feature cache for one server.
 
-Entries are keyed by the exact encoded image bytes. Only retained reasoning
-frames survive completed requests; action frames are discarded. Model weights
+Entries are keyed by the exact encoded image bytes. Retained reasoning frames and
+the most recent action frame survive completed requests. Model weights
 and processor settings must remain immutable for this installation's lifetime.
 """
 from collections import OrderedDict
@@ -22,6 +22,7 @@ class VisionCache:
         self.max_entries = max_entries
         self.entries = OrderedDict()
         self.reasoning_keys = []
+        self.last_action_key = None
         self.stats = dict(preprocess_hits=0, preprocess_misses=0,
                           vision_hits=0, vision_misses=0, audits=0)
 
@@ -35,15 +36,20 @@ class VisionCache:
         self.entries[key] = entry
         self.entries.move_to_end(key)
         while len(self.entries) > self.max_entries:
-            self.entries.popitem(last=False)
+            # Replace the previous action before evicting retained thoughts.
+            victim = next((k for k in self.entries if k != key and k not in self.reasoning_keys),
+                          next(iter(self.entries)))
+            del self.entries[victim]
 
     def retain_reasoning(self, current_key, rounds, new_thought):
         if new_thought:
             # A text-only thought still occupies a history round. Preserve its
             # None slot so later history eviction drops the matching image.
             self.reasoning_keys.append(current_key)
+        elif current_key is not None:
+            self.last_action_key = current_key
         self.reasoning_keys = self.reasoning_keys[-rounds:] if rounds else []
-        keep = set(self.reasoning_keys)
+        keep = {*self.reasoning_keys, self.last_action_key}
         for key in list(self.entries):
             if key not in keep:
                 del self.entries[key]
@@ -160,6 +166,7 @@ def install(server, engine):
         if server._state.reasoning_context is None:
             cache.entries.clear()
             cache.reasoning_keys.clear()
+            cache.last_action_key = None
         return result
 
     server._image_preprocess = preprocess

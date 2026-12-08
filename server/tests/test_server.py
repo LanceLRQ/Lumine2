@@ -24,11 +24,10 @@ SCREENSHOTS = [
     _SCREENSHOT_DIR / "room.png",
 ]
 
-SYSTEM = (
-    "You are a video game AI agent controlling a character in a 3D action game. "
-    "Given a screenshot and the conversation history, output the single best next "
-    "action as one short imperative sentence."
-)
+# Exercise the checkpoint's six-slice action protocol in both service modes.
+_PROMPT = (Path(__file__).resolve().parents[1] / "sash" / "assets" / "default_prompt.txt").read_text(encoding="utf-8")
+_PROMPT = _PROMPT.replace("<instruction>", "向前移动并观察四周。")
+SYSTEM = _PROMPT.replace("<thinking_mode>", "Instant")
 
 INSTRUCTIONS = [
     "What do you see? What is the best immediate action?",
@@ -91,7 +90,7 @@ def _run_session_inner(n_turns: int, window: int, seed: int = 0):
         messages    = [sys_msg] + flat_hist + [u_msg]
 
         kv_before = _executor.kv_seq.item()
-        reply, ex = _handle_chat(messages, max_tokens=32)
+        reply, ex = _handle_chat(messages, max_tokens=128, action_only=True)
         kv_after  = _executor.kv_seq.item()
 
         history.append((u_msg, {"role": "assistant", "content": reply}))
@@ -223,7 +222,7 @@ def run_overflow():
         for turn in range(2):
             u_msg    = _user_msg(img_b64, INSTRUCTIONS[turn])
             messages = [sys_msg] + [m for pair in history for m in pair] + [u_msg]
-            reply, _ = _handle_chat(messages, max_tokens=32)
+            reply, _ = _handle_chat(messages, max_tokens=128, action_only=True)
             history.append((u_msg, {"role": "assistant", "content": reply}))
         warm_pos    = _state.req.pos
         warm_cached = len(_state.turn_kv_counts)
@@ -234,7 +233,7 @@ def run_overflow():
         _executor.max_len = warm_pos + 64
         u_msg    = _user_msg(img_b64, INSTRUCTIONS[2])
         messages = [sys_msg] + [m for pair in history for m in pair] + [u_msg]
-        reply, extras = _handle_chat(messages, max_tokens=32)
+        reply, extras = _handle_chat(messages, max_tokens=128, action_only=True)
 
         assert reply, "overflow turn returned an empty reply"
         assert extras["cold_start"], "overflow turn did not cold-start"
@@ -259,7 +258,7 @@ def run_overflow():
         _do_reset()
         _executor.max_len = 32   # below one image turn, so it cannot fit from cold
         try:
-            _handle_chat([sys_msg, _user_msg(img_b64, INSTRUCTIONS[3])], max_tokens=32)
+            _handle_chat([sys_msg, _user_msg(img_b64, INSTRUCTIONS[3])], max_tokens=128, action_only=True)
         except HTTPException as exc:
             assert exc.status_code == 507, f"expected 507, got {exc.status_code}"
             print(f"  unservable request still raises 507: {str(exc.detail)[:60]}…")
@@ -291,13 +290,7 @@ def check_async_sash_bit_exact_parity():
     orig_echo_env = os.environ.get("ALLOW_CONTEXT_IMAGE_ECHO")
 
     pils = [_img_to_b64(p) for p in SCREENSHOTS]
-    prompt_path = Path(__file__).resolve().parents[1] / "sash" / "assets" / "default_prompt.txt"
-    rs_system = (
-        prompt_path.read_text(encoding="utf-8")
-        .replace("<thinking_mode>", "Adaptive Thinking")
-        .replace("<instruction>", "向前移动并观察四周。")
-    )
-    sys_msg = {"role": "system", "content": rs_system}
+    sys_msg = {"role": "system", "content": _PROMPT.replace("<thinking_mode>", "Adaptive Thinking")}
 
     def _snapshot_state():
         server._drain_pending_context_compact()
@@ -429,9 +422,9 @@ def check_async_sash_bit_exact_parity():
             assert torch.equal(c0, c1), f"GDN conv layer {idx} diverged"
         for idx, (r0, r1) in enumerate(zip(state_sync["rec_in"], state_async["rec_in"])):
             assert torch.equal(r0, r1), f"GDN rec_in layer {idx} diverged"
-        for idx, ((k0, v0), (k1, v1)) in enumerate(zip(state_sync["kv"], state_async["kv"])):
-            assert torch.equal(k0, k1), f"K cache layer {idx} diverged"
-            assert torch.equal(v0, v1), f"V cache layer {idx} diverged"
+        for idx, (sync_layer, async_layer) in enumerate(zip(state_sync["kv"], state_async["kv"], strict=True)):
+            for field, (left, right) in enumerate(zip(sync_layer, async_layer, strict=True)):
+                assert torch.equal(left, right), f"KV cache layer {idx} tensor {field} diverged"
         assert torch.equal(state_sync["mtp_kc"], state_async["mtp_kc"]), "MTP K cache diverged"
         assert torch.equal(state_sync["mtp_vc"], state_async["mtp_vc"]), "MTP V cache diverged"
         print("  10-turn reasoning HTTP (clean GDN rewind + cached vision) bit-exact between ASYNC_CONTEXT_COMPACT=0 and 1")

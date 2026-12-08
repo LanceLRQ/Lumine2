@@ -111,6 +111,7 @@ class ArchProfile:
     tp_size: int = 1             # 1 (single GPU) or 2 (SM90 NV12 Fused P2P TP2)
     is_rocm: bool = False        # True on AMD ROCm/HIP GPUs
     supports_fp8_mm: bool = True # True iff torch._scaled_mm FP8 is supported on this GPU
+    weight_dtype: str = "fp8"
 
     @property
     def is_sm90(self) -> bool:
@@ -141,6 +142,9 @@ def resolve_arch_profile(
     else:
         arch_name = "sm90" if is_90 else ("sm120" if is_120 else "generic")
         fp8_mm = bool(supports_fp8_mm) if supports_fp8_mm is not None else (cap >= (8, 9))
+    weight_dtype = config.get_str("WEIGHT_DTYPE", environ=env)
+    if weight_dtype == "auto":
+        weight_dtype = "fp8" if fp8_mm else "bf16"
     tp_size = config.get_int("TP_SIZE", environ=env)
     if tp_size not in (1, 2):
         raise ValueError(f"TP_SIZE must be 1 or 2, got {tp_size}")
@@ -153,6 +157,7 @@ def resolve_arch_profile(
     else:
         decode_nsplit = config.get_int("FUSED_DECODE_NSPLIT", environ=env)
 
+    hardware_fp8 = weight_dtype == "fp8" and fp8_mm
     return ArchProfile(
         arch_name=arch_name,
         capability=cap,
@@ -165,11 +170,12 @@ def resolve_arch_profile(
         draft_use_fp16=is_90,
         vit_attn_mode="sm90_split96_wgmma" if is_90 else "fa_varlen",
         unified_decode_graph=config.get_bool("UNIFIED_DECODE_GRAPH", is_90 or tp_size == 2, environ=env),
-        fused_fp8_decode=config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
-        vit_fp8_opt=config.get_bool("VIT_FP8_OPT", is_90, environ=env),
+        fused_fp8_decode=hardware_fp8 and config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
+        vit_fp8_opt=hardware_fp8 and config.get_bool("VIT_FP8_OPT", is_90, environ=env),
         tp_size=tp_size,
         is_rocm=is_rocm,
         supports_fp8_mm=fp8_mm,
+        weight_dtype=weight_dtype,
     )
 
 

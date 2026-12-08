@@ -180,7 +180,9 @@ class ROCmConfigAndDispatchTests(unittest.TestCase):
             if tmp_ctx is not None:
                 tmp_ctx.cleanup()
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires GPU")
+    @unittest.skipUnless(torch.cuda.is_available() and
+                         (torch.version.hip is not None or torch.cuda.get_device_capability() >= (8, 9)),
+                         "requires Triton E4M3 support")
     @torch.inference_mode()
     def test_paged_fp8_prefill_bf16_dot_matches_reference_and_zero_extra_jit(self):
         torch.manual_seed(2)

@@ -30,6 +30,7 @@ import asyncio
 import base64
 import math
 import concurrent.futures
+from contextvars import ContextVar
 import copy
 import ctypes
 import io
@@ -181,7 +182,8 @@ def _event_summary(e: dict) -> str:
         return f"{e['exc_type']}: {e['msg']}"
     if ev == "startup":
         return (f"model={e['model_path']}  max_len={e['max_len']}  device={e['device']}  "
-                f"gpu={e.get('gpu', 'unknown')}")
+                f"gpu={e.get('gpu', 'unknown')}  weight_dtype={e.get('weight_dtype')}  "
+                f"pinned_embed_offload={e.get('pinned_embed_offload')}")
     if ev == "async_context_compact":
         return f"turn={e['turn']}  compact_ms={e['compact_ms']}  kv={e['kv_after']}"
     return str(e)
@@ -314,7 +316,7 @@ class SessionState:
 
 
 _state          = SessionState()
-_idle_secs      = 10.0     # overwritten by --idle-reset-secs at startup
+_idle_secs      = 300.0     # overwritten by --idle-reset-secs at startup
 _kv_window      = 32768    # overwritten by --kv-window at startup
 _stateless      = False    # overwritten by --stateless at startup; reset before every request
 _force_thinking_steps = -1 # <= 0 disables periodic forced thinking
@@ -323,6 +325,7 @@ _inference_lock = threading.RLock()  # one GPU operation at a time (active turn 
 _tp2_health_cache: dict | None = None
 _context_compact_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctx-compact")
 _predecoded_tls = threading.local()
+_action_slice_stream = ContextVar("action_slice_stream", default=None)
 
 
 def _cuda_sync() -> None:
@@ -839,7 +842,7 @@ def _prefill_reasoning(messages, ids, pv, thw):
                     _state.turn_mtp_counts.append(mtp_added if b_idx == n_b - 1 else 0)
                 _state.reasoning_prefix_turns = len(rebuilt_buckets)
                 _executor.snapshot_reasoning_state(_state.req)
-                return _executor.prefill(_state.req, ids[:, prefix_end:], pixel_values=pv_cur, grid_thw=thw_cur)
+                return _executor.prefill(_state.req, ids[:, prefix_end:], pixel_values=pv_cur, grid_thw=thw_cur, reply_start=True)
         sys_n = _state.system_prefix
         if 0 < sys_n < ids.shape[1]:
             _executor._next_prefill_mtp_cap = 0
@@ -850,9 +853,9 @@ def _prefill_reasoning(messages, ids, pv, thw):
                 _executor._next_prefill_mtp_cap = None
                 _executor._next_prefill_skip_lm_head = False
             _executor.snapshot_reasoning_state(_state.req)
-            return _executor.prefill(_state.req, ids[:, sys_n:], pixel_values=pv, grid_thw=thw)
+            return _executor.prefill(_state.req, ids[:, sys_n:], pixel_values=pv, grid_thw=thw, reply_start=True)
         _executor.snapshot_reasoning_state(_state.req)
-    return _executor.prefill(_state.req, ids, pixel_values=pv, grid_thw=thw)
+    return _executor.prefill(_state.req, ids, pixel_values=pv, grid_thw=thw, reply_start=True)
 
 
 def _pending_prefix_len() -> int:
@@ -1058,7 +1061,7 @@ def _prefill_and_decode(
     if _reasoning:
         logits, draft = _prefill_reasoning(messages, ids, pv, thw)
     else:
-        logits, draft = _executor.prefill(_state.req, ids, pixel_values=pv, grid_thw=thw)
+        logits, draft = _executor.prefill(_state.req, ids, pixel_values=pv, grid_thw=thw, reply_start=True)
     _state.context_initialized = True
     _state.pending_close = False   # now actually in KV
     _state.pending_tail  = None
@@ -1175,7 +1178,8 @@ def _decode_with_format_guard(first_tok, draft, max_tokens, action_only=False):
     Returns (tokens, accept_rate, n_steps, reply, guard_info); guard_info is None
     when no validation is enabled.
     """
-    validate_action_fn = validate_action_reply if _action_format_guard_enabled() else None
+    slices = _action_slice_stream.get()
+    validate_action_fn = validate_action_reply if slices is not None or _action_format_guard_enabled() else None
     guarded = validate_action_fn is not None or action_only
     check_thought = validate_action_fn is not None and not action_only
     max_retries = _max_decode_retries()
@@ -1197,7 +1201,8 @@ def _decode_with_format_guard(first_tok, draft, max_tokens, action_only=False):
     try:
         while True:
             suffix, accept_rate, n_steps = _executor.run(
-                _state.req, first_tok, draft, max_new_tokens=decode_budget)
+                _state.req, first_tok, draft, max_new_tokens=decode_budget,
+                **({"on_tokens": slices.on_tokens} if slices is not None and retries == 0 else {}))
             tokens = retained + suffix
             reply = _processor.tokenizer.decode(tokens, skip_special_tokens=False)
             ended_on_stop = bool(tokens and tokens[-1] in STOP_IDS)
@@ -1223,6 +1228,9 @@ def _decode_with_format_guard(first_tok, draft, max_tokens, action_only=False):
                     action_error = str(exc)
             if not thought_failed and action_error is None:
                 return tokens, accept_rate, n_steps, reply, guard_info(**(verdict or {"accepted": True}))
+            if slices is not None and slices.published:
+                # A full-turn retry could replace actions the client has already executed.
+                raise ValueError(f"Invalid action after a streamed slice: {action_error or verdict['reason']}")
             require_thought = require_thought or verdict is not None
             if thought_failed:
                 thought_retries += 1
@@ -1868,8 +1876,7 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
     t_prep = time.perf_counter()
     prefill_msgs, images, image_wh, n_evicted, cold_start = _prepare_chat(messages)
     reasoning_snapshot = (_snapshot_reasoning_context()
-                          if getattr(_state, "_include_reasoning_context", False)
-                          and _reasoning else None)
+                          if getattr(_state, "_include_reasoning_context", False) else None)
     prepare_ms = (time.perf_counter() - t_prep) * 1000
     force_thinking = False if action_only else _should_force_thinking()
     if action_only:
@@ -1906,38 +1913,108 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
                    "parse_ms": round(parse_ms, 1), "prepare_ms": round(prepare_ms, 1)}
 
 
-def _stream_checked_reasoning(messages, max_tokens, base, parse_ms, action_only=False):
-    """Buffer the validated turn so rejected thoughts never reach SSE clients.
+class _ActionSliceStream:
+    """Publish validated, marker-terminated slices of the first decode attempt."""
 
-    The caller holds _inference_lock. Share the regular decode path to keep
-    retry, cache bookkeeping and history publication identical for both APIs.
-    """
-    def sse(obj):
-        return (f"data: {json.dumps(obj)}\n\n").encode()
+    def __init__(self, send):
+        self.send = send
+        self.tokens = []
+        self.published = ""
+        self.buffered = False
+        self.separators = 0
+        self.tokenizer = _processor.tokenizer
+        self.sep_id = self.tokenizer.convert_tokens_to_ids(special_tokens.ACTION_SEP)
 
-    started = time.perf_counter()
-    reply, extras = _handle_chat(messages, max_tokens, parse_ms=parse_ms, action_only=action_only)
+    def on_tokens(self, ids):
+        if self.buffered:
+            return
+        if not self.tokens and ids[0] != ACTION_START_ID:
+            self.buffered = True
+            return
+        for token in ids:
+            self.tokens.append(token)
+            if token == self.sep_id:
+                self.separators += 1
+                if self.separators == 1:
+                    continue  # Mouse totals alone are not an executable slice.
+            elif token != special_tokens.ACTION_END_ID:
+                continue
+            prefix = self.tokenizer.decode(self.tokens, skip_special_tokens=False)
+            # For a separator, an empty next slice is a legal completion. This
+            # also rejects a separator opening a seventh slice.
+            complete = prefix + special_tokens.ACTION_END if token == self.sep_id else prefix
+            try:
+                validate_action_reply(complete)
+            except ValueError:
+                self.buffered = True
+                return
+            if not prefix.startswith(self.published):
+                raise ValueError("Decoded action prefix changed after publication")
+            self.send(prefix[len(self.published):], not self.published)
+            self.published = prefix
+
+
+def _sse(obj):
+    return (f"data: {json.dumps(obj)}\n\n").encode()
+
+
+def _stream_checked_reasoning(messages, max_tokens, base, parse_ms, action_only=False,
+                              publish=None, request_started=None):
+    """Run the same guarded turn and history bookkeeping for both SSE modes."""
+    started = request_started if request_started is not None else time.perf_counter()
+    first_slice_ms = None
+
+    def content(text, first):
+        delta = {"role": "assistant", "content": text} if first else {"content": text}
+        return _sse({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+
+    def send_slice(text, first):
+        nonlocal first_slice_ms
+        if first:
+            first_slice_ms = (time.perf_counter() - started) * 1000
+        publish(content(text, first))
+
+    slices = _ActionSliceStream(send_slice) if publish is not None else None
+    stream_token = _action_slice_stream.set(slices)
+    try:
+        reply, extras = _handle_chat(messages, max_tokens, parse_ms=parse_ms, action_only=action_only)
+    finally:
+        _action_slice_stream.reset(stream_token)
+    published = slices.published if slices is not None else ""
+    if not reply.startswith(published):
+        raise ValueError("Validated reply differs from its streamed action prefix")
     _record_history(messages[-1], reply)
     turn_idx = _state.episode_turns
     cycle_reset = _advance_context_window()
+    total_ms = (time.perf_counter() - started) * 1000
     # The context snapshot can contain image payloads; keep it out of JSONL.
     log_extras = {key: value for key, value in extras.items() if key != "reasoning_context"}
     pos_before = log_extras.pop("pos_before")
-    _emit({**log_extras, "event": "request", "turn": turn_idx, "stream": True,
-           "stream_buffered": True, "reasoning": _reasoning,
+    timing = {"server_total_ms": round(total_ms, 3),
+              "first_slice_ms": round(total_ms if first_slice_ms is None else first_slice_ms, 3),
+              "prefill_ms": extras.get("prefill_ms"), "decode_ms": extras.get("decode_ms"),
+              "steps_since_thinking": extras.get("steps_since_thinking"),
+              "force_thinking_steps": _force_thinking_steps}
+    _emit({**log_extras, **timing, "event": "request", "turn": turn_idx, "stream": True,
+           "stream_buffered": not bool(published), "reasoning": _reasoning,
            "cycle_reset": cycle_reset,
            "n_history": max(0, sum(m["role"] == "user" for m in messages) - 1),
            "has_image": extras["image_wh"] is not None,
            "kv_after": _executor.kv_seq.item(), "req_pos_before": pos_before,
            "req_pos_after": _state.req.pos, "mtp_seq": _executor.mtp_seq.item(),
            "system_prefix": _state.system_prefix, "max_tokens": max_tokens,
-           "total_ms": round((time.perf_counter() - started) * 1000, 1)})
-    yield sse({**base, "choices": [{"index": 0,
-        "delta": {"role": "assistant", "content": reply}, "finish_reason": None}]})
-    yield sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": extras.get("finish_reason", "stop")}],
-               "usage": {"prompt_tokens": extras["n_prefill_tok"],
-                         "completion_tokens": extras["n_generated"],
-                         "total_tokens": extras["n_prefill_tok"] + extras["n_generated"]}})
+           "total_ms": round(total_ms, 1)})
+    if not published or len(published) < len(reply):
+        yield content(reply[len(published):], not published)
+    include_ctx = getattr(_state, "_include_reasoning_context", False)
+    metadata = {"x_evaluation_timing": timing} if include_ctx or publish is not None else {}
+    if include_ctx:
+        metadata["reasoning_context"] = extras["reasoning_context"]
+    yield _sse({**base, **metadata, "choices": [{"index": 0, "delta": {},
+                "finish_reason": extras.get("finish_reason", "stop")}],
+                "usage": {"prompt_tokens": extras["n_prefill_tok"],
+                          "completion_tokens": extras["n_generated"],
+                          "total_tokens": extras["n_prefill_tok"] + extras["n_generated"]}})
     yield b"data: [DONE]\n\n"
 
 
@@ -1950,16 +2027,12 @@ def _stream_chat_sync(
     predecoded: dict | None = None,
     release_slot: bool = False,
     action_only: bool = False,
+    publish=None,
+    include_ctx=False,
+    allow_ctx_images=False,
+    request_started=None,
 ):
-    """Sync generator yielding SSE bytes. FastAPI runs this in a thread pool.
-
-    Always buffers and validates the complete turn via _stream_checked_reasoning
-    before yielding chunks, so malformed thoughts/actions never reach clients and
-    client disconnects (GeneratorExit) cannot leave half-written KV/GDN state.
-    """
-    def _sse(obj: dict) -> bytes:
-        return (f"data: {json.dumps(obj)}\n\n").encode()
-
+    """Run and finish a turn on its inference thread, including history and compaction."""
     base = {"id": cid, "object": "chat.completion.chunk",
             "created": int(time.time()), "model": model_name}
 
@@ -1967,6 +2040,8 @@ def _stream_chat_sync(
         with _inference_lock:
             _drain_pending_context_compact_locked()
             _predecoded_tls.entry = predecoded
+            _state._include_reasoning_context = include_ctx
+            _state._include_reasoning_context_images = allow_ctx_images
             try:
                 if action_only:
                     try:
@@ -1974,17 +2049,22 @@ def _stream_chat_sync(
                     except ActionOnlyViolation as exc:
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
                 yield from _stream_checked_reasoning(messages, max_tokens, base, parse_ms,
-                                                     action_only=action_only)
+                                                     action_only=action_only, publish=publish,
+                                                     request_started=request_started)
             except HTTPException as exc:
                 yield _sse({"error": {"message": exc.detail, "code": exc.status_code}})
                 yield b"data: [DONE]\n\n"
             except Exception as exc:
                 _emit({"event": "error", "exc_type": type(exc).__name__,
                        "msg": str(exc), "tb": traceback.format_exc(), "stream": True})
+                if publish is not None:
+                    _do_reset(source="action_slice_stream_error")
                 yield _sse({"error": {"message": f"{type(exc).__name__}: {exc}", "code": 500}})
                 yield b"data: [DONE]\n\n"
             finally:
                 _predecoded_tls.entry = None
+                _state._include_reasoning_context = False
+                _state._include_reasoning_context_images = False
                 _executor.set_action_only(False)
     finally:
         if release_slot and _request_slot_lock.locked():
@@ -2046,6 +2126,9 @@ async def chat_completions(request: Request):
     if output_cap > 0:
         max_tokens = min(max_tokens, output_cap)
     stream     = bool(body.get("stream", False))
+    stream_slices = body.get("stream_action_slices", False)
+    if type(stream_slices) is not bool:
+        raise HTTPException(status_code=400, detail="stream_action_slices must be a boolean")
     model_name = os.path.basename(MODEL_PATH)
     cid        = f"chatcmpl-{uuid.uuid4().hex}"
 
@@ -2063,23 +2146,67 @@ async def chat_completions(request: Request):
                     return sys_msgs + list(_state.history) + [copy.deepcopy(cur_user)]
 
             messages = await asyncio.to_thread(_prepare_stream_messages)
-            async def _stream_chat_async():
-                try:
-                    chunks = await asyncio.to_thread(
-                        lambda: list(_stream_chat_sync(
-                            messages, max_tokens, cid, model_name,
-                            parse_ms=parse_ms, predecoded=predecoded, release_slot=False,
-                            action_only=action_only,
-                        ))
-                    )
-                    for chunk in chunks:
-                        yield chunk
-                finally:
-                    if _request_slot_lock.locked():
-                        _request_slot_lock.release()
+            loop = asyncio.get_running_loop()
+            kwargs = dict(parse_ms=parse_ms, predecoded=predecoded, action_only=action_only,
+                          include_ctx=include_ctx, allow_ctx_images=allow_ctx_images,
+                          request_started=t_parse)
+            if stream_slices:
+                queue = asyncio.Queue()
+                disconnected = threading.Event()
 
+                def publish(chunk):
+                    if disconnected.is_set():
+                        return
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, chunk)
+                    except RuntimeError:
+                        # The ASGI loop can close while the inference thread still owns KV/GDN.
+                        if not loop.is_closed():
+                            raise
+                        disconnected.set()
+
+                def produce():
+                    try:
+                        for chunk in _stream_chat_sync(messages, max_tokens, cid, model_name,
+                                                       publish=publish, **kwargs):
+                            if chunk != b"data: [DONE]\n\n":
+                                publish(chunk)
+                    except Exception as exc:
+                        # Includes failures before the decode guard is entered.
+                        publish(_sse({"error": {"message": str(exc), "code": 500}}))
+                    finally:
+                        _request_slot_lock.release()
+                        publish(b"data: [DONE]\n\n")
+
+                async def incremental_chunks():
+                    try:
+                        while True:
+                            chunk = await queue.get()
+                            yield chunk
+                            if chunk == b"data: [DONE]\n\n":
+                                break
+                    finally:
+                        disconnected.set()
+
+                chunks = incremental_chunks()
+                loop.run_in_executor(None, produce)
+            else:
+                async def buffered_chunks():
+                    # Preserve list buffering and the legacy slot lifetime during delivery.
+                    worker = loop.run_in_executor(
+                        None, lambda: list(_stream_chat_sync(messages, max_tokens, cid, model_name, **kwargs)))
+                    try:
+                        for chunk in await asyncio.shield(worker):
+                            yield chunk
+                    finally:
+                        if worker.done():
+                            _request_slot_lock.release()
+                        else:
+                            worker.add_done_callback(lambda _: _request_slot_lock.release())
+
+                chunks = buffered_chunks()
             return StreamingResponse(
-                _stream_chat_async(),
+                chunks,
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
@@ -2294,6 +2421,8 @@ async def chat_completions(request: Request):
         response_json_encode_ms=round((time.perf_counter() - serialize_start) * 1000, 3),
         response_bytes=len(response.body),
         server_total_ms=round(total_ms, 3),
+        prefill_ms=extras["prefill_ms"], decode_ms=extras["decode_ms"],
+        steps_since_thinking=extras["steps_since_thinking"], force_thinking_steps=_force_thinking_steps,
         handler_before_response_ms=round((time.perf_counter() - t_parse) * 1000, 3),
     )
     response.headers["X-Evaluation-Timing"] = json.dumps(transport_timing, separators=(",", ":"))
@@ -2368,11 +2497,14 @@ async def health():
             mtp_seq_val = _executor.mtp_seq.item()
         return {
             "status":        "ok",
+            "weight_dtype": getattr(_ex_w, "weight_dtype", None),
+            "pinned_embed_offload": bool(getattr(_ex_w, "pinned_embed_offload", False)),
             "engine":        ENGINE,
             "busy":          busy,
             "action_only_supported": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,
             "action_only_streaming_supported": True,
+            "action_slice_streaming_supported": True,
             "action_only_forbidden_markers": list(FORBIDDEN_MARKERS),
             "action_format_guard_enabled": _action_format_guard_enabled(),
             "max_decode_retries": _max_decode_retries(),
@@ -2465,8 +2597,8 @@ def main():
     parser.add_argument("--port",            type=int, default=8000)
     parser.add_argument("--log-file",        default="server.jsonl",
                         help="Path for structured JSONL log (appended, never truncated)")
-    parser.add_argument("--idle-reset-secs", type=float, default=10.0,
-                        help="Reset GDN/KV state after this many seconds of inactivity (default: 10; <= 0 disables)")
+    parser.add_argument("--idle-reset-secs", type=float, default=300.0,
+                        help="Reset GDN/KV state after this many seconds of inactivity (default: 300; <= 0 disables)")
     parser.add_argument("--stateless",  action="store_true",
                         help="Reset session before every request (baseline eval mode)")
     parser.add_argument("--kv-window", type=int, default=config.get_int("MAX_LEN"),
@@ -2575,6 +2707,8 @@ def main():
         "event":      "startup",
         "engine":     ENGINE,
         "attention_backend": engine.ATTENTION_BACKEND,
+        "weight_dtype": getattr(_weights, "weight_dtype", None),
+        "pinned_embed_offload": bool(getattr(_weights, "pinned_embed_offload", False)),
         "runtime_settings": config.snapshot(),
         "model_path": MODEL_PATH,
         "max_len":    _executor.max_len,
@@ -2612,8 +2746,10 @@ def main():
     })
 
     if config.get_bool("VISION_FEATURE_CACHE"):
-        from sash.vision_cache import install as install_vision_cache
-        install_vision_cache(sys.modules[__name__], engine)
+        mod = sys.modules.get(__name__)
+        if mod is not None:
+            from sash.vision_cache import install as install_vision_cache
+            install_vision_cache(mod, engine)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

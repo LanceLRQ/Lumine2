@@ -77,7 +77,9 @@ class PinnedBF16Embedding:
         return self.weight_host.numel() * self.weight_host.element_size()
 
 
-@triton.jit
+# Slicing off an odd-length system prefix leaves an 8-byte-aligned token ID.
+# Each program reads one scalar ID; its alignment cannot change vectorization.
+@triton.jit(do_not_specialize_on_alignment=("Ids_ptr",))
 def _embed_lookup_bf16_pinned_kernel(
     Ids_ptr,
     W_ptr,

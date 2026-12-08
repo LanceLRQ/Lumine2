@@ -105,7 +105,11 @@ def causal_conv1d_fn(x, weight, bias=None, activation=None, initial_states=None,
         raise NotImplementedError(f"causal_conv1d_fn fallback supports silu, got {activation!r}")
     width = weight.shape[-1]
     if triton is None or not x.is_cuda or width < 1 or width > 8 or x.ndim != 3:
-        return _causal_conv1d_pytorch(x, weight, bias=bias, activation=activation, initial_states=initial_states)
+        y = _causal_conv1d_pytorch(x, weight, bias=bias, activation=activation, initial_states=initial_states)
+        if x.ndim == 3 and x.stride(1) == 1:
+            B, C, L = x.shape
+            return x.new_empty((B, L, C)).transpose(1, 2).copy_(y)
+        return y
 
     B, C, L = x.shape
     w2d = weight.reshape(C, width)
@@ -121,11 +125,12 @@ def causal_conv1d_fn(x, weight, bias=None, activation=None, initial_states=None,
         init_t = x
         sib = sic = siw = 0
 
-    out = torch.empty_like(x)
     # Coalesce along the contiguous inner axis: channel-last (sxc == 1) vs channel-first (sxl == 1).
     if x.stride(1) == 1:
+        out = x.new_empty((B, L, C)).transpose(1, 2)
         block_l, block_c = 16, 128
     else:
+        out = x.new_empty((B, C, L))
         block_l, block_c = 64, 32
 
     grid = (triton.cdiv(L, block_l), triton.cdiv(C, block_c), B)

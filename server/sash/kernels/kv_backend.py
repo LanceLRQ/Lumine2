@@ -5,6 +5,7 @@ Encapsulates the KV cache implementations behind one interface:
     V_T FP8 KV for TMA + FP8 WGMMA prefill, nsplit=33 V_T decode, and 2 TB/s slide.
   * `PagedFP8Backend` (fp8, SM120 and other GPUs): 128-token paged FP8 KV
     (CuTeDSL TMA FP8 prefill + fused paged split-KV decode + paged slide).
+  * `ContigINT8Backend` (int8): contiguous symmetric INT8 KV + per-row FP32 scales.
   * `ContigBF16Backend` (bf16, any GPU): contiguous BF16 KV through FlashAttention.
 
 Standardized methods:
@@ -21,7 +22,7 @@ from sash.kernels.arch_profile import ArchProfile
 
 
 class KVCacheBackend:
-    """Base interface for per-architecture FP8 KV cache implementations."""
+    """Base interface for attention KV cache implementations."""
 
     kind: str = "paged_fp8"
     kv_dtype_name: str = "paged_fp8"
@@ -52,9 +53,9 @@ class KVCacheBackend:
         raise NotImplementedError
 
     def reset(self, ex) -> None:
-        for kc, vc in ex.kv.values():
-            kc.zero_()
-            vc.zero_()
+        for layer in ex.kv.values():
+            for tensor in layer:
+                tensor.zero_()
 
     def prefill_attn(
         self, ex, layer_idx: int, q: torch.Tensor, k_new: torch.Tensor,
@@ -73,10 +74,10 @@ class KVCacheBackend:
     ) -> None:
         raise NotImplementedError
 
-    def snapshot_state(self, ex, seq_len: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    def snapshot_state(self, ex, seq_len: int) -> list[tuple[torch.Tensor, ...]]:
         raise NotImplementedError
 
-    def restore_state(self, ex, snap: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+    def restore_state(self, ex, snap: list[tuple[torch.Tensor, ...]]) -> None:
         raise NotImplementedError
 
     def _sweep_orthogonal_slides(self, ex) -> None:
@@ -456,16 +457,106 @@ class ContigBF16Backend(KVCacheBackend):
             vc[:, :n].copy_(v_saved)
 
 
-KV_CACHE_DTYPES = ("fp8", "bf16")
+class ContigINT8Backend(KVCacheBackend):
+    """Contiguous signed K/V payloads with separate FP32 scales per token and KV head."""
+
+    kind = "contig_int8"
+    kv_dtype_name = "int8"
+
+    def alloc(self, max_seq_len: int, device) -> list[torch.Tensor]:
+        self.max_seq_len = max_seq_len
+        rows = (1, max_seq_len, self.kv_heads)
+        return [
+            torch.zeros((*rows, self.head_dim), device=device, dtype=torch.int8),
+            torch.zeros((*rows, self.head_dim), device=device, dtype=torch.int8),
+            torch.zeros(rows, device=device, dtype=torch.float32),
+            torch.zeros(rows, device=device, dtype=torch.float32),
+        ]
+
+    def prefill_attn(self, ex, layer_idx, q, k_new, v_new, kv_start):
+        from sash.kernels import kv_int8
+        from sash.kernels.attention_backend import flash_attn_func
+
+        cache = ex.kv[layer_idx]
+        kv_int8.append(cache, k_new, v_new, kv_start)
+        if kv_start == 0:
+            return flash_attn_func(q, k_new, v_new, causal=True)
+        return kv_int8.attention(q, cache, kv_start)
+
+    def decode_attn(self, ex, layer_idx, q, k_new, v_new, kv_len_dev):
+        from sash.kernels import kv_int8
+
+        cache = ex.kv[layer_idx]
+        kv_int8.append(cache, k_new, v_new, kv_len_dev)
+        return kv_int8.attention(q, cache, kv_len_dev, self.nsplit)
+
+    def slide_and_rotate(self, ex, offset, seq, drop_len, rope_count):
+        end = seq - drop_len
+        if end <= offset:
+            return
+        if drop_len:
+            step = min(drop_len, 4096)  # Each source/destination pair is disjoint.
+            for layer in ex.kv.values():
+                for pos in range(offset, end, step):
+                    stop = min(pos + step, end)
+                    for tensor in layer:
+                        tensor[:, pos:stop].copy_(tensor[:, pos + drop_len:stop + drop_len])
+        if rope_count:
+            cos, sin = ex._spinback_factors(rope_count)
+            for kc, _, ks, _ in ex.kv.values():
+                for pos in range(offset, end, 4096):
+                    stop = min(pos + 4096, end)
+                    keys = kc[:, pos:stop].float().mul_(ks[:, pos:stop, :, None])
+                    ex._spin_back(keys, 0, stop - pos, cos, sin)
+                    scales = keys.abs().amax(-1).div_(127).clamp_min_(1e-8)
+                    kc[:, pos:stop].copy_(keys.div_(scales[..., None]).round_())
+                    ks[:, pos:stop].copy_(scales)
+
+    def snapshot_state(self, ex, seq_len):
+        return [tuple(x[:, :seq_len].to("cpu", copy=True) for x in ex.kv[i])
+                for i in sorted(ex.kv)]
+
+    def restore_state(self, ex, snap):
+        for i, saved in zip(sorted(ex.kv), snap, strict=True):
+            for tensor, rows in zip(ex.kv[i], saved, strict=True):
+                tensor[:, :rows.size(1)].copy_(rows)
+
+    def warmup_attn_splits(self, ex):
+        if not ex.kv or self.max_seq_len < 2:
+            return
+        layer = next(iter(ex.kv))
+        device = ex.kv[layer][0].device
+        t = min(4, self.max_seq_len - 1)
+        q = torch.zeros((1, t, self.q_heads, self.head_dim), dtype=self.dtype, device=device)
+        k = torch.zeros((1, t, self.kv_heads, self.head_dim), dtype=self.dtype, device=device)
+        # T, start and token strides are runtime arguments, including packed QKV's V stride.
+        self.prefill_attn(ex, layer, q, k, k, 0)
+        self.prefill_attn(ex, layer, q, k, k, 1)
+        self.decode_attn(ex, layer, q, k, k, torch.ones(1, device=device, dtype=torch.int32))
+
+    def warmup_slide(self, ex):
+        # Slide uses eager Torch operations for every chunk length; one chunk covers rotation.
+        if self.max_seq_len > 1 and ex.kv:
+            self.slide_and_rotate(ex, 0, min(16, self.max_seq_len), 1, 1)
+
+
+KV_CACHE_DTYPES = ("auto", "fp8", "bf16", "int8")
 
 
 def make_kv_backend(
     arch: ArchProfile, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
-    kv_cache_dtype: str = "fp8",
+    kv_cache_dtype: str = "auto",
 ) -> KVCacheBackend:
-    """FP8 picks the architecture's FP8 layout; bf16 uses ContigBF16Backend everywhere."""
+    """Resolve the requested KV dtype and architecture to a cache layout."""
     if kv_cache_dtype not in KV_CACHE_DTYPES:
         raise ValueError(f"KV_CACHE_DTYPE={kv_cache_dtype!r}; use one of {', '.join(KV_CACHE_DTYPES)}")
+    pre_ada = not arch.is_rocm and (0, 0) < arch.capability < (8, 9)
+    if kv_cache_dtype == "auto":
+        kv_cache_dtype = "bf16" if pre_ada else "fp8"
+    if pre_ada and kv_cache_dtype == "fp8":
+        raise ValueError("FP8 KV on NVIDIA requires SM89 or newer; set KV_CACHE_DTYPE=bf16")
+    if kv_cache_dtype == "int8":
+        return ContigINT8Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if kv_cache_dtype == "bf16":
         return ContigBF16Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if arch.kv_backend_kind == "sm90_contig_fp8_vt":
