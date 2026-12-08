@@ -142,7 +142,7 @@ class ModelClient:
     def _authorization(self):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
-    def check_server_config(self, *, log_path):
+    def check_server_config(self, *, log_path=None):
         """Validate server-owned context policy, select the mode, and log it."""
         health_url = self._service_route("/health")
         try:
@@ -181,17 +181,18 @@ class ModelClient:
         print(f"Model server configuration ({mode} mode): "
               + json.dumps(config, ensure_ascii=False), flush=True)
 
-        config_path = Path(str(log_path) + ".server.jsonl")
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        record = {
-            "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            "api_url": self.api_url,
-            "mode": mode,
-            "reasoning": reasoning,
-            "server_config": config,
-        }
-        with config_path.open("a", encoding="utf-8") as fout:
-            fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if log_path is not None:
+            config_path = Path(str(log_path) + ".server.jsonl")
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            record = {
+                "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                "api_url": self.api_url,
+                "mode": mode,
+                "reasoning": reasoning,
+                "server_config": config,
+            }
+            with config_path.open("a", encoding="utf-8") as fout:
+                fout.write(json.dumps(record, ensure_ascii=False) + "\n")
         self.server_reasoning = reasoning
         self.server_action_slice_streaming = health.get("action_slice_streaming_supported") is True
         return config

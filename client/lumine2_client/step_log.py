@@ -68,9 +68,12 @@ class StepLogger:
                     args = self.queue.get(timeout=0.02)
                 except queue.Empty:
                     continue
+                if self.fout is None and not self.console_enabled:
+                    continue
                 row = format_record(*args)
-                self.fout.write(json.dumps(row, ensure_ascii=False) + "\n")
-                self.fout.flush()
+                if self.fout is not None:
+                    self.fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    self.fout.flush()
                 if not self.console_enabled:
                     continue
                 try:

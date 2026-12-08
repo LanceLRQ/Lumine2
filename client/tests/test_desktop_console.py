@@ -143,6 +143,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.request("/api/session/start", {"instruction": "探索地图"})[0], 200)
         self.assertTrue(self.started.wait(1))
         self.assertIn("--stream-actions", self.argv)
+        self.assertIn("--no-execution-log", self.argv)
+        self.assertNotIn("--execution-data-path", self.argv)
         self.assertEqual(self.argv[self.argv.index("--instruction") + 1], "探索地图")
         self.assertEqual(self.request("/api/server/reset", {})[0], 409)
         self.assertEqual(self.request("/api/session/start", {})[0], 409)
@@ -152,6 +154,34 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.request("/api/session/stop", {})[1]["status"], "stopping")
         self.assertEqual(self.request("/api/session/start", {})[0], 409)
         self.assertEqual(self.request("/api/session/instruction", {"instruction": " "})[0], 400)
+
+    def test_execution_log_toggle_and_noop_writers(self):
+        from lumine2_client.cli import parse_args
+        from lumine2_client.model.client import ModelClient
+        from lumine2_client.step_log import StepLogger
+
+        state = self.request("/api/state")[1]
+        self.assertFalse(state["settings"]["execution_log"])
+        self.assertEqual(self.request("/api/session/start", {"execution_log": True})[0], 200)
+        self.assertTrue(self.started.wait(1))
+        self.assertIn("--execution-data-path", self.argv)
+        self.assertNotIn("--no-execution-log", self.argv)
+        self.assertTrue(self.request("/api/state")[1]["log_path"].endswith(".jsonl"))
+        self.assertTrue(parse_args(["--no-execution-log"]).no_execution_log)
+        self.assertFalse(parse_args([]).no_execution_log)
+
+        logger = StepLogger(None, console_enabled=False)
+        logger.submit({"action_status": "executed", "processed_frame": "x" * 1024}, 1, 0)
+        logger.close()
+
+        client = ModelClient("http://127.0.0.1:8000/v1/chat/completions", "lumine2")
+        payload = {"reasoning": True, "force_thinking_steps": 120, "action_window_frames": 120,
+                   "max_len": 32768, "reasoning_history_rounds": 15}
+        fake_resp = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+        with patch.object(client, "_request", return_value=fake_resp):
+            cfg = client.check_server_config(log_path=None)
+        self.assertEqual(cfg["max_len"], 32768)
+        self.assertFalse((self.root / "execution_data").exists())
 
     def test_settings_persist_and_listener_switches(self):
         self.assertEqual(self.request("/api/settings", {"lan_enabled": True, "hud_enabled": False})[0], 200)

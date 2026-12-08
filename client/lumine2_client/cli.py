@@ -1,6 +1,7 @@
 """Command line, prompt loading, and startup for the evaluation loop."""
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 import os
@@ -43,6 +44,8 @@ def parse_args(argv=None):
     parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
                         help="Pause agent for N ms after physical user mouse input (0 disables; try 750 when enabling; default: %(default)s)")
     parser.add_argument("--execution-data-path", type=Path)
+    parser.add_argument("--no-execution-log", action="store_true",
+                        help="Disable writing execution_data JSONL and server config logs to disk")
     parser.add_argument("--config", type=Path,
                         help=f"JSON config file (default: {CONFIG_PATH.name} in the client directory)")
     parser.add_argument("--model-api-url", metavar="URL",
@@ -173,11 +176,15 @@ def run_evaluation(run_loop, argv=None, *, controller=None):
     # Window cropping is implemented for Windows only; Linux captures the monitor.
     crop_to_window = not args.no_crop_window and sys.platform == "win32"
     print(f"Capture: {'game window crop' if crop_to_window else 'full monitor'} -> model input {size_label}", flush=True)
-    save_path = args.execution_data_path or Path(
-        f"execution_data/general_game_async_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
-    )
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Execution log: {save_path.resolve()}", flush=True)
+    save_path = None
+    if not args.no_execution_log:
+        save_path = args.execution_data_path or Path(
+            f"execution_data/general_game_async_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
+        )
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Execution log: {save_path.resolve()}", flush=True)
+    else:
+        print("Execution log: disabled", flush=True)
     print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
     stop_options = {}
     if controller is not None:
@@ -212,7 +219,8 @@ def run_evaluation(run_loop, argv=None, *, controller=None):
                 stop.wait(args.start_delay)
                 if game is None:
                     game = open_game()
-                with save_path.open("a", encoding="utf-8") as fout:
+                log_cm = save_path.open("a", encoding="utf-8") if save_path is not None else nullcontext(None)
+                with log_cm as fout:
                     control = dict(controller=controller, build_updated_prompt=prompt_for) if controller is not None else {}
                     run_loop(game, model, args, fout, system_prompt=system_prompt, **control)
             finally:

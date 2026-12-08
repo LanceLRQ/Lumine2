@@ -19,7 +19,7 @@ DEFAULTS = {
     "server_url": os.environ.get("MODEL_API_URL") or os.environ.get("MODEL_BASE_URL") or "http://127.0.0.1:8000",
     "game": "genshin_impact_cn", "process_name": "YuanShen.exe", "instruction": "推进游戏主线剧情",
     "frame_size": "dynamic", "stream_actions": True, "action_continuity": "adaptive",
-    "user_mouse_pause_ms": 750, "hud_enabled": True, "start_delay": 5,
+    "user_mouse_pause_ms": 750, "hud_enabled": True, "execution_log": False, "start_delay": 5,
 }
 GAME_PRIORITY = {"yuanshen.exe": 0, "cyberpunk2077.exe": 1, "spider-man2.exe": 2}
 STATUS_LABELS = {"stopped": "已停止", "starting": "启动中", "running": "运行中", "paused": "已暂停",
@@ -207,8 +207,13 @@ class DesktopController:
             if runner is None or session_factory is None:
                 from lumine2_client.run import main as runner, SessionController as session_factory
             session = session_factory()
-            log = self.root / "execution_data" / f"desktop_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
-            argv = ["--execution-data-path", str(log), "--model-api-url", settings["server_url"]]
+            log = None
+            argv = ["--model-api-url", settings["server_url"]]
+            if settings["execution_log"]:
+                log = self.root / "execution_data" / f"desktop_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
+                argv.extend(["--execution-data-path", str(log)])
+            else:
+                argv.append("--no-execution-log")
             for name in ("game", "process_name", "instruction", "frame_size", "action_continuity",
                          "user_mouse_pause_ms", "start_delay"):
                 if settings[name] != "":
@@ -234,7 +239,8 @@ class DesktopController:
                     self.changed(message)
 
             self.session = session
-            self.state = {"status": "starting", "instruction": settings["instruction"], "log_path": str(log)}
+            self.state = {"status": "starting", "instruction": settings["instruction"],
+                          "log_path": str(log) if log is not None else None}
             unsubscribe = session.subscribe(publish)
 
             def work():

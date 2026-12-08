@@ -451,10 +451,16 @@
                   </label>
                 </div>
                 <div class="section-head">
-                  <label class="check">
-                    <input id="stream_actions" type="checkbox" />
-                    流式动作
-                  </label>
+                  <div class="switches">
+                    <label class="check">
+                      <input id="stream_actions" type="checkbox" />
+                      流式动作
+                    </label>
+                    <label class="check">
+                      <input id="execution_log" type="checkbox" />
+                      写入磁盘日志
+                    </label>
+                  </div>
                   <button id="save" type="button">保存会话设置</button>
                 </div>
               </details>
@@ -583,7 +589,8 @@
         'action_continuity',
         'user_mouse_pause_ms',
         'start_delay',
-        'stream_actions'
+        'stream_actions',
+        'execution_log'
       ];
       let state,
         processes = [],
