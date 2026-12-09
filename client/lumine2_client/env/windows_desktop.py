@@ -154,9 +154,17 @@ def confine_pointer(hwnd, *, center=False):
     if os.environ.get("POINTER_CONFINE") == "0" or not hwnd:
         return False
     user32 = _pointer_user32()
+    if user32.GetForegroundWindow() != hwnd:
+        return False
     client_bounds = _client_rect(user32, hwnd)
     if client_bounds is None:
         return False
+    if not center:
+        current_clip = wintypes.RECT()
+        if (user32.GetClipCursor(ctypes.byref(current_clip))
+                and not _is_full_virtual_screen(user32, current_clip)
+                and _rect_within(current_clip, client_bounds)):
+            return False
     return _clamp_cursor_to_bounds(user32, _inset_bounds(client_bounds), center=center)
 
 
@@ -179,6 +187,9 @@ def pointer_confinement(hwnd):
         yield
         return
     user32 = _pointer_user32()
+    if user32.GetForegroundWindow() != hwnd:
+        yield
+        return
     client_bounds = _client_rect(user32, hwnd)
     if client_bounds is None:
         yield
@@ -213,11 +224,13 @@ def pointer_confinement(hwnd):
     try:
         yield
     finally:
-        _clamp_cursor_to_bounds(user32, applied_bounds, center=False)
         current_clip = wintypes.RECT()
         if (user32.GetClipCursor(ctypes.byref(current_clip))
                 and _rect_equals(current_clip, applied_bounds)):
-            if release_to_null or user32.GetForegroundWindow() != hwnd:
+            still_focused = user32.GetForegroundWindow() == hwnd
+            if still_focused:
+                _clamp_cursor_to_bounds(user32, applied_bounds, center=False)
+            if release_to_null or not still_focused:
                 user32.ClipCursor(None)
             else:
                 user32.ClipCursor(ctypes.byref(old_clip))

@@ -132,11 +132,15 @@ class FakeUser32:
 
 
 class WindowsPointerConfineTests(unittest.TestCase):
+    def setUp(self):
+        env_patch = patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("POINTER_CONFINE", None)
+
     def test_confine_inside_client_area_is_noop(self):
         fake = FakeUser32(cursor=(1720, 720))
-        with patch.object(windows_desktop, "_pointer_user32", return_value=fake), \
-             patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("POINTER_CONFINE", None)
+        with patch.object(windows_desktop, "_pointer_user32", return_value=fake):
             self.assertFalse(windows_desktop.confine_pointer(1234))
             self.assertEqual(fake.set_cursor_calls, [])
 
@@ -264,14 +268,18 @@ class WindowsPointerConfineTests(unittest.TestCase):
 
     def test_pointer_confinement_preserves_clip_installed_by_game_during_move(self):
         fake = FakeUser32(cursor=(1720, 720))
-        game_lock_clip = (1719, 719, 1720, 720)
+        game_lock_clip = (760, 180, 765, 185)
         with patch.object(windows_desktop, "_pointer_user32", return_value=fake):
             with windows_desktop.pointer_confinement(1234):
                 fake.simulate_relative_move(50, 0)
-                # Game engages its own pointer lock during the move.
+                # Game engages its own pointer lock and places the cursor inside it
+                # (outside our 8px inset) during the move.
                 fake.clip = game_lock_clip
+                fake.cursor = [762, 182]
             self.assertEqual(fake.clip_calls, [(768, 188, 2672, 1252)])
             self.assertEqual(fake.clip, game_lock_clip)
+            self.assertEqual(fake.set_cursor_calls, [])
+            self.assertEqual(tuple(fake.cursor), (762, 182))
 
     def test_pointer_confinement_restores_custom_wider_clip_even_on_exception(self):
         wider_clip = (500, 100, 3000, 1300)
@@ -289,10 +297,58 @@ class WindowsPointerConfineTests(unittest.TestCase):
         fake = FakeUser32(cursor=(1720, 720), initial_clip=wider_clip, foreground_hwnd=1234)
         with patch.object(windows_desktop, "_pointer_user32", return_value=fake):
             with windows_desktop.pointer_confinement(1234):
-                # User Alt+Tabs to another window before the scope exits.
+                # User Alt+Tabs to another window and cursor leaves our bounds before exit.
                 fake.foreground_hwnd = 9999
+                fake.cursor = [100, 100]
             self.assertEqual(fake.clip_calls, [(768, 188, 2672, 1252), None])
             self.assertEqual(fake.clip, (0, 0, 3440, 1440))
+            self.assertEqual(fake.set_cursor_calls, [])
+            self.assertEqual(tuple(fake.cursor), (100, 100))
+
+    def test_pointer_confinement_does_not_warp_cursor_if_focus_and_clip_lost_during_move(self):
+        fake = FakeUser32(cursor=(1720, 720), foreground_hwnd=1234)
+        with patch.object(windows_desktop, "_pointer_user32", return_value=fake):
+            with windows_desktop.pointer_confinement(1234):
+                # User Alt+Tabs away and Windows automatically clears ClipCursor.
+                fake.foreground_hwnd = 9999
+                fake.clip = (0, 0, 3440, 1440)
+                fake.cursor = [100, 100]
+            # Post-move confine_pointer() in _execute_one_step must also leave the cursor alone.
+            self.assertFalse(windows_desktop.confine_pointer(1234))
+            self.assertEqual(fake.clip_calls, [(768, 188, 2672, 1252)])
+            self.assertEqual(fake.clip, (0, 0, 3440, 1440))
+            self.assertEqual(fake.set_cursor_calls, [])
+            self.assertEqual(tuple(fake.cursor), (100, 100))
+
+    def test_confine_and_pointer_confinement_skip_background_window_or_game_client_clip(self):
+        fake_bg = FakeUser32(cursor=(100, 100), foreground_hwnd=9999)
+        with patch.object(windows_desktop, "_pointer_user32", return_value=fake_bg):
+            self.assertFalse(windows_desktop.confine_pointer(1234))
+            self.assertFalse(windows_desktop.center_pointer(1234))
+            with windows_desktop.pointer_confinement(1234):
+                pass
+            self.assertEqual(fake_bg.set_cursor_calls, [])
+            self.assertEqual(fake_bg.clip_calls, [])
+
+        # If the game already clips the cursor inside its client area (even outside our 8px inset),
+        # confine_pointer must not push the cursor away from the game's lock.
+        fake_game_clip = FakeUser32(cursor=(762, 182), initial_clip=(760, 180, 765, 185))
+        with patch.object(windows_desktop, "_pointer_user32", return_value=fake_game_clip):
+            self.assertFalse(windows_desktop.confine_pointer(1234))
+            self.assertEqual(fake_game_clip.set_cursor_calls, [])
+            self.assertEqual(tuple(fake_game_clip.cursor), (762, 182))
+
+        # An unclipped borderless-fullscreen window (clip == full virtual screen) is not a game
+        # lock, so confine_pointer still keeps the cursor off the outer 8px screen edge.
+        fake_fullscreen = FakeUser32(
+            client_origin=(0, 0),
+            client_size=(1920, 1080),
+            virtual_screen=(0, 0, 1920, 1080),
+            cursor=(0, 0),
+        )
+        with patch.object(windows_desktop, "_pointer_user32", return_value=fake_fullscreen):
+            self.assertTrue(windows_desktop.confine_pointer(1234))
+            self.assertEqual(tuple(fake_fullscreen.cursor), (8, 8))
 
     def test_pointer_confine_env_zero_disables_all_confinement(self):
         fake = FakeUser32(cursor=(3200, 1300))
