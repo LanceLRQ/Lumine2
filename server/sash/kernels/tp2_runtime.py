@@ -266,7 +266,8 @@ def _rank1_worker_main(
                     if grid_thw is not None and cmd_msg.get("cpu_grid") is not None:
                         grid_thw._cpu_grid = cmd_msg["cpu_grid"]
                     ex._next_prefill_vision_embeds = vis_override
-                    ex.prefill(req, input_ids, pixel_values=pixel_values, grid_thw=grid_thw)
+                    ex.prefill(req, input_ids, pixel_values=pixel_values, grid_thw=grid_thw,
+                               reply_continuation=cmd_msg.get("reply_continuation", False))
                     conn.send(("ok", {"pos": req.pos, "rope_pos": req.rope_pos}))
 
                 elif op == CMD_MTP_PREFILL:
@@ -335,7 +336,8 @@ def _rank1_worker_main(
                             if actual_r2
                             else getattr(ex, "_rec_srcs_r3", getattr(ex, "_rec_srcs", None))
                         )
-                    ex.truncate_step(req, int(cmd_msg["keep"]))
+                    ex.truncate_step(req, int(cmd_msg["keep"]),
+                                     force_mtp_rollback=cmd_msg.get("force_mtp_rollback", False))
                     conn.send(("ok", None))
 
                 elif op == CMD_SNAPSHOT_DECODE_START:
@@ -555,6 +557,7 @@ class TP2Coordinator:
         skip_lm_head: bool,
         p2p_vis_rows: int = 0,
         mtp_seq_sync: int | None = None,
+        reply_continuation: bool = False,
     ) -> None:
         with self._lock:
             self._wait_ack_prev()
@@ -576,6 +579,8 @@ class TP2Coordinator:
                 "p2p_vis_rows": int(p2p_vis_rows),
                 "mtp_seq_sync": None if mtp_seq_sync is None else int(mtp_seq_sync),
             }
+            if reply_continuation:
+                msg["reply_continuation"] = True
             self._cmd_seq += 1
             self._hdr.cmd_op = CMD_PREFILL
             self._hdr.cmd_seq = self._cmd_seq
@@ -640,7 +645,7 @@ class TP2Coordinator:
     def truncate_step(self, req_pos: int, req_rope_pos: int, step_kv_rows: int,
                       last_accept, chain_entries: int, keep: int,
                       mtp_seq_sync: int | None = None,
-                      use_r2: bool = False) -> None:
+                      use_r2: bool = False, force_mtp_rollback: bool = False) -> None:
         self._dispatch_control(CMD_TRUNCATE_STEP, {
             "req_pos": int(req_pos),
             "req_rope_pos": int(req_rope_pos),
@@ -650,6 +655,7 @@ class TP2Coordinator:
             "keep": int(keep),
             "mtp_seq_sync": None if mtp_seq_sync is None else int(mtp_seq_sync),
             "use_r2": bool(use_r2),
+            "force_mtp_rollback": force_mtp_rollback,
         })
 
     def snapshot_decode_start(self, req_pos: int, req_rope_pos: int) -> None:

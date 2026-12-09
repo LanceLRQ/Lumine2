@@ -282,6 +282,10 @@ def main():
             importlib.import_module(name)
         from sash.kernels.arch_profile import get_arch_profile
         arch = get_arch_profile()
+        if config.get_str("SM86_OPT_PROFILE") != "off" and config.apply_sm86_profile(
+                capability=capability, is_rocm=is_rocm, supports_fp8_mm=arch.supports_fp8_mm):
+            arch = get_arch_profile()
+            result['defaults'] = config.snapshot()
         result['arch_profile'] = {
             'arch_name': arch.arch_name,
             'sm_count': arch.sm_count,

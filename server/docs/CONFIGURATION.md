@@ -115,6 +115,18 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Context length the checkpoint was fine-tuned at; RoPE is in-distribution up to here. <em>(advanced)</em></td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SMOOTHQUANT_<wbr>SCALES_<wbr>PATH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">INT8 SmoothQuant calibration (.pt or .safetensors). Default search: MODEL_<wbr>PATH, then /<wbr>app/<wbr>cache, for smoothquant_<wbr>scales.pt. identity uses unit scales for comparison. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SMOOTHQUANT_<wbr>ALPHA</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0.5</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">SmoothQuant migration strength in [0, 1]. An explicit value overrides the calibration artifact&#x27;s alpha. <em>(advanced)</em></td>
+    </tr>
   </tbody>
 </table>
 
@@ -160,6 +172,12 @@ Action-frame windows, retained thoughts and cache maintenance. Frame counts here
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Reasoning mode: run compaction, action-window sliding and MTP trimming after the response is sent.</td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">REASONING_<wbr>MAX_<wbr>TOKENS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Soft cap on thought tokens when the reply has space for a complete action. 0 disables.</td>
+    </tr>
   </tbody>
 </table>
 
@@ -192,6 +210,18 @@ Action-frame windows, retained thoughts and cache maintenance. Frame counts here
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">32</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Frames kept by VISION_<wbr>FEATURE_<wbr>CACHE. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VISION_<wbr>CACHE_<wbr>SIMILARITY_<wbr>THRESHOLD</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0.0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Mean patch difference allowed for approximate reuse of one action frame. 0 enables byte-exact cache hits only. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VISION_<wbr>CACHE_<wbr>MAX_<wbr>REUSE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">4</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Maximum consecutive approximate frame hits before refreshing ViT. <em>(advanced)</em></td>
     </tr>
   </tbody>
 </table>
@@ -454,6 +484,12 @@ Request output limits, image-echo permissions, CPU threads and startup warmup. H
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Allow include_<wbr>reasoning_<wbr>context_<wbr>images to return raw base64 frames.</td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ACTION_<wbr>SLICE_<wbr>STREAMING</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Allow clients to request incremental SSE action slices.</td>
+    </tr>
   </tbody>
 </table>
 
@@ -503,10 +539,16 @@ KV cache precision, attention backends and architecture-specific kernel switches
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM86_<wbr>OPT_<wbr>PROFILE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int8_<wbr>sq</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Single-GPU pre-SM89 NVIDIA preset. bf16 and int8_<wbr>sq enable Ampere optimizations for unset settings. Native FP8 GPUs and ROCm ignore this preset.</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">WEIGHT_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int8_<wbr>sq</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Projection weights. auto selects FP8 on native FP8 MMA GPUs and original BF16 elsewhere. On Ampere, use fp8 explicitly to reduce memory. BF16 weights require TP_<wbr>SIZE=1.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Projection weights. auto selects FP8 on native FP8 MMA GPUs and original BF16 elsewhere. int8_<wbr>sq uses SmoothQuant for the LLM trunk on pre-SM89 NVIDIA GPUs. BF16 and int8_<wbr>sq require TP_<wbr>SIZE=1.</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>

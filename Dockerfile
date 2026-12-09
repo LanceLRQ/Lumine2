@@ -19,6 +19,20 @@ RUN uv pip install --python /opt/venv/bin/python \
     safetensors==0.8.0 Pillow==12.2.0 numpy==2.4.6 fastapi==0.136.3 \
     uvicorn==0.49.0 huggingface-hub==1.24.0 einops==0.8.2 orjson==3.11.9 pytest
 
+# Build FA2 for Ampere when requested. flash-attn 2.8.3 uses the sm_80
+# cubin on SM86 and needs a CUDA toolkit in addition to the runtime wheels.
+ARG INSTALL_FLASH_ATTN=0
+RUN if [ "$INSTALL_FLASH_ATTN" = "1" ]; then \
+    curl -L --fail "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb" -o /tmp/cuda-keyring.deb && \
+    dpkg -i /tmp/cuda-keyring.deb && apt-get update && \
+    apt-get install -y --no-install-recommends g++ cuda-nvcc-13-0 cuda-libraries-dev-13-0 && \
+    uv pip install --python /opt/venv/bin/python setuptools wheel ninja && \
+    CUDA_HOME=/usr/local/cuda-13.0 FLASH_ATTN_CUDA_ARCHS=80 FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=4 \
+    uv pip install --python /opt/venv/bin/python --no-build-isolation flash-attn==2.8.3 && \
+    touch /opt/venv/.flash-attn-sm80 && \
+    rm -rf /tmp/cuda-keyring.deb /var/lib/apt/lists/*; \
+    fi
+
 WORKDIR /app/server
 COPY server/ ./
 CMD ["python", "-m", "sash.server", "--host", "0.0.0.0", "--port", "8000"]

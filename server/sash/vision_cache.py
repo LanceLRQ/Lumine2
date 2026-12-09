@@ -1,11 +1,13 @@
 """Opt-in, bounded image preprocessing and vision-feature cache for one server.
 
 Entries are keyed by the exact encoded image bytes. Retained reasoning frames and
-the most recent action frame survive completed requests. Model weights
-and processor settings must remain immutable for this installation's lifetime.
+the most recent cached action frame survive completed requests. Single-image
+requests can optionally reuse the action frame's features for similar inputs.
+Model weights and processor settings must remain immutable for this installation's lifetime.
 """
 from collections import OrderedDict
 import hashlib
+from math import prod
 
 from sash import config
 import torch
@@ -23,8 +25,11 @@ class VisionCache:
         self.entries = OrderedDict()
         self.reasoning_keys = []
         self.last_action_key = None
+        self.consecutive_perceptual_hits = 0
         self.stats = dict(preprocess_hits=0, preprocess_misses=0,
-                          vision_hits=0, vision_misses=0, audits=0)
+                          vision_hits=0, vision_misses=0, audits=0,
+                          perceptual_hits=0, perceptual_skips_max_reuse=0,
+                          perceptual_misses=0)
 
     def get(self, key):
         entry = self.entries.get(key)
@@ -56,10 +61,13 @@ class VisionCache:
 
 
 def install(server, engine):
-    if hasattr(server, "_vision_cache"):
+    if getattr(server, "_vision_cache", None) is not None:
         raise RuntimeError("Vision cache already installed")
     cache = VisionCache(config.get_int("VISION_CACHE_MAX_ENTRIES"))
     audit = config.get_bool("VISION_CACHE_AUDIT")
+    threshold = config.get_float("VISION_CACHE_SIMILARITY_THRESHOLD") if not audit else 0.0
+    max_reuse = config.get_int("VISION_CACHE_MAX_REUSE") if threshold > 0 else 0
+    max_patch_difference = min(0.12, threshold * 12)
     original_preprocess = server._image_preprocess
     original_tokenise = server._tokenise
     original_vision = engine.vit_forward
@@ -113,6 +121,27 @@ def install(server, engine):
         # Preserve full correctness through the original path in that case.
         if any(entry is None for entry in entries):
             return original_vision(pixels, grid, weights)
+        if (threshold > 0 and len(keys) == 1 and entries[0]["vision"] is None
+                and pixels.shape[0] == prod(cpu_grid[0])):
+            previous = cache.entries.get(cache.last_action_key)
+            same_grid = (previous is not None and previous["vision"] is not None
+                         and previous["processed"][1].tolist() == [list(cpu_grid[0])])
+            if same_grid and cache.consecutive_perceptual_hits >= max_reuse:
+                cache.stats["perceptual_skips_max_reuse"] += 1
+            else:
+                if same_grid:
+                    signature = pixels.float().mean(-1)
+                    if "signature" not in previous:
+                        previous["signature"] = previous["processed"][0].float().mean(-1)
+                    difference = (signature - previous["signature"]).abs()
+                    mean, max_patch = torch.stack((difference.mean(), difference.max())).tolist()
+                    if mean <= threshold and max_patch <= max_patch_difference:
+                        # Only real ViT outputs enter the SHA cache and become baselines.
+                        cache.consecutive_perceptual_hits += 1
+                        cache.stats["perceptual_hits"] += 1
+                        return previous["vision"]
+                    entries[0]["signature"] = signature
+                cache.stats["perceptual_misses"] += 1
         features, offset = [], 0
         for key, entry, shape in zip(keys, entries, cpu_grid):
             n = shape[0] * shape[1] * shape[2]
@@ -131,6 +160,8 @@ def install(server, engine):
         if offset != pixels.shape[0]:
             raise RuntimeError("Cached frame patch lengths do not cover pixels")
         result = features[0] if len(features) == 1 else torch.cat(features, dim=0)
+        if threshold > 0:
+            cache.consecutive_perceptual_hits = 0
         if audit:
             reference = original_vision(pixels, grid, weights)
             cache.stats["audits"] += 1
@@ -151,10 +182,14 @@ def install(server, engine):
                 if part.get("type") == "image_url":
                     value = part.get("image_url", "")
                     has_image = has_image or bool(value.get("url", "") if isinstance(value, dict) else value)
-        cache.retain_reasoning(
-            current_key if has_image else None,
-            len(context.reasoning) if context is not None else 0,
-            server._state.reasoning_boundary == "reasoning_new_thought")
+        completed_key = current_key if has_image else None
+        new_thought = server._state.reasoning_boundary == "reasoning_new_thought"
+        if threshold > 0 and not new_thought:
+            entry = cache.entries.get(completed_key)
+            if entry is None or entry["vision"] is None:
+                completed_key = None
+        cache.retain_reasoning(completed_key, len(context.reasoning) if context is not None else 0,
+                               new_thought)
         return result
 
     def reset(*args, **kwargs):
@@ -167,6 +202,8 @@ def install(server, engine):
             cache.entries.clear()
             cache.reasoning_keys.clear()
             cache.last_action_key = None
+            cache.consecutive_perceptual_hits = 0
+            cache.stats.update(perceptual_hits=0, perceptual_skips_max_reuse=0, perceptual_misses=0)
         return result
 
     server._image_preprocess = preprocess

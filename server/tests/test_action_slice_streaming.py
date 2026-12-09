@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -100,6 +101,28 @@ class DecodeNotificationTests(unittest.TestCase):
 
 
 class ActionSliceStreamingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"ACTION_SLICE_STREAMING": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    async def test_disabled_by_default_buffers_even_when_requested(self):
+        with patch.dict(os.environ, {}, clear=True):
+            ns, state, _, blocked, resume = scenario([FIRST + LAST], FIRST)
+            self.assertFalse((await ns["health"]())["action_slice_streaming_supported"])
+            resp = await ns["chat_completions"](request())
+            first = asyncio.create_task(anext(resp.body_iterator))
+            try:
+                self.assertTrue(await asyncio.to_thread(blocked.wait, .5))
+                self.assertFalse(first.done())
+                self.assertEqual(state.history, [])
+            finally:
+                resume.set()
+            self.assertEqual(payload(await asyncio.wait_for(first, 1))["choices"][0]["delta"]["content"],
+                             FIRST + LAST)
+            rest = [chunk async for chunk in resp.body_iterator]
+            self.assertEqual(rest[-1], b"data: [DONE]\n\n")
+
     async def test_explicit_stream_has_timing_without_reasoning_context(self):
         ns, _, _, _, _ = scenario([FIRST + LAST])
         resp = await ns["chat_completions"](request(include_context=False))
@@ -107,6 +130,26 @@ class ActionSliceStreamingTests(unittest.IsolatedAsyncioTestCase):
         final = payload(chunks[-2])
         self.assertNotIn("reasoning_context", final)
         self.assertEqual(5, final["x_evaluation_timing"]["force_thinking_steps"])
+
+    async def test_health_reports_selected_profile_and_effective_features(self):
+        with patch.dict(os.environ, {"SM86_OPT_PROFILE": "int8_sq", "REASONING_MAX_TOKENS": "96",
+                                     "VISION_CACHE_SIMILARITY_THRESHOLD": "0.008"}):
+            ns, _, ex, _, _ = scenario([FIRST + LAST])
+            unsupported = await ns["health"]()
+            self.assertEqual(unsupported["sm86_opt_profile"], "int8_sq")
+            self.assertFalse(unsupported["sm86_opt_profile_active"])
+            self.assertIsNone(unsupported["smoothquant_scales_path"])
+            self.assertIsNone(unsupported["vision_cache_stats"])
+            ex.w = SimpleNamespace(weight_dtype="int8_sq", smoothquant_scales_path="/tmp/scales.pt")
+            ns.update(_sm86_opt_profile_active=True,
+                      _vision_cache=SimpleNamespace(stats={"perceptual_hits": 2}))
+            h = await ns["health"]()
+            self.assertTrue(h["sm86_opt_profile_active"])
+            self.assertEqual(h["smoothquant_scales_path"], "/tmp/scales.pt")
+            self.assertEqual(h["reasoning_max_tokens"], 96)
+            self.assertEqual(h["vision_cache_similarity_threshold"], 0.008)
+            self.assertEqual(h["vision_cache_max_reuse"], 4)
+            self.assertEqual(h["vision_cache_stats"], {"perceptual_hits": 2})
 
     async def test_first_slice_arrives_while_decode_is_blocked(self):
         ns, state, _, blocked, resume = scenario([FIRST + LAST], FIRST)

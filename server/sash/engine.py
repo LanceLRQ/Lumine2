@@ -1,6 +1,7 @@
 from sash import config
 from sash import special_tokens as st
 from sash.protocol.action_only import FORBIDDEN_IDS, mask_reasoning_logits
+from sash.protocol.action_validation import NUM_CHUNK
 config.apply_defaults()
 from sash.kernels import triton_jit_guard as _triton_jit_guard
 _triton_jit_guard.install_hooks()
@@ -21,6 +22,10 @@ try:
 except ImportError:  # no causal-conv1d build for this platform: use fused Triton fallback
     from sash.kernels.causal_conv1d_triton import causal_conv1d_fn
 from sash.kernels.arch_profile import get_arch_profile
+from sash.kernels.int8_sq import (
+    Int8LinearWeight, compute_smooth_scale, fold_smooth_scale_into_gemma_norm,
+    int8_sq_decode_linear, int8_sq_prefill_linear, quantize_linear_int8,
+)
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
     flash_attn_func,
@@ -238,6 +243,17 @@ def fp8_quant_w_tensor(w):
 _ARCH_PROFILE = get_arch_profile(DEVICE)
 _USE_FAST_ACCUM = _ARCH_PROFILE.use_fast_accum
 _SUPPORTS_FP8_MM = _ARCH_PROFILE.supports_fp8_mm
+
+
+def configure_sm86_profile(profile=None) -> bool:
+    global _ARCH_PROFILE
+    active = config.apply_sm86_profile(
+        profile, capability=_ARCH_PROFILE.capability, is_rocm=_ARCH_PROFILE.is_rocm,
+        supports_fp8_mm=_ARCH_PROFILE.supports_fp8_mm,
+    )
+    if active:
+        _ARCH_PROFILE = get_arch_profile(DEVICE)
+    return active
 
 
 def fp8_linear_tensor(x_fp8, scale_a, w_fp8, scale_s):
@@ -542,12 +558,36 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
     weight_dtype = get_arch_profile(DEVICE).weight_dtype
-    bf16 = weight_dtype == "bf16"
+    int8_sq = weight_dtype == "int8_sq"
+    bf16 = weight_dtype in ("bf16", "int8_sq")
     if bf16 and tp_size != 1:
-        raise ValueError("WEIGHT_DTYPE=bf16 requires TP_SIZE=1")
+        raise ValueError(f"WEIGHT_DTYPE={weight_dtype} requires TP_SIZE=1")
+    calibration = None
+    scales_path = None
+    if int8_sq:
+        selected = config.get_str("SMOOTHQUANT_SCALES_PATH")
+        if selected == "identity":
+            print("[sash] SmoothQuant: using identity scales (uncalibrated)", flush=True)
+        else:
+            from sash.calibrate_smoothquant import load_calibration
+            candidates = ((Path(selected).expanduser(),) if selected else
+                          (Path(path) / "smoothquant_scales.pt", Path("/app/cache/smoothquant_scales.pt")))
+            scales_path = next((p.resolve() for p in candidates if p.is_file()), None)
+            if scales_path is None:
+                raise FileNotFoundError(
+                    f"SmoothQuant calibration not found at {', '.join(map(str, candidates))}. "
+                    f"Run python -m sash.calibrate_smoothquant --model-path {path} "
+                    "--frames-dir <screenshots> --output <smoothquant_scales.pt> "
+                    "and set SMOOTHQUANT_SCALES_PATH to the output."
+                )
+            calibration = load_calibration(scales_path, _geo)
+            alpha = (config.get_float("SMOOTHQUANT_ALPHA") if config.was_explicitly_set("SMOOTHQUANT_ALPHA")
+                     else calibration["alpha"])
+            print(f"[sash] SmoothQuant: {scales_path} ({calibration['n_frames']} frames, alpha={alpha})",
+                  flush=True)
     sd = _Checkpoint(path)
     # Keep the existing projection slots for TP workers. A missing scale denotes
-    # original BF16 values throughout the loader, GEMMs and projection heads.
+    # BF16 activations for either original BF16 or packed INT8 weights.
     def native(weight):
         return weight.to(DTYPE), None
     pack = native if bf16 else fp8_quant_w
@@ -569,8 +609,21 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     def q_col_shard(key):
         return pack(slice1(sd[key]).to(DTYPE).to(DEVICE))
 
+    def sq_projection(layer, name, *parts, norm=None):
+        weight = (parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)).to(device=DEVICE, dtype=DTYPE)
+        if calibration is None:
+            return quantize_linear_int8(weight), norm
+        key = f"layer.{layer}.{name}"
+        act_max = calibration["act_max"][key].to(device=weight.device)
+        if act_max.shape[0] != weight.shape[1]:
+            raise ValueError(f"SmoothQuant calibration {key} must match weight K={weight.shape[1]}")
+        scale = compute_smooth_scale(act_max, weight, alpha)
+        packed = quantize_linear_int8(weight, scale, folded=norm is not None)
+        return packed, fold_smooth_scale_into_gemma_norm(norm, scale) if norm is not None else None
+
     w        = W()
     w.weight_dtype = weight_dtype
+    w.smoothquant_scales_path = str(scales_path) if scales_path is not None else None
     w.tp_rank = tp_rank
     w.tp_size = tp_size
     if config.get_bool("PINNED_EMBED_OFFLOAD"):
@@ -605,20 +658,35 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         lw = W()
         lw.norm1 = t(lp + "input_layernorm.weight")
         lw.norm2 = t(lp + "post_attention_layernorm.weight")
-        gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
-        up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
-        lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
-        lw.gateup_s   = scales(gate_s, up_s)
-        lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
+        if int8_sq:
+            lw.gateup_fp8, lw.norm2 = sq_projection(
+                i, "gateup", sd[lp + "mlp.gate_proj.weight"], sd[lp + "mlp.up_proj.weight"], norm=lw.norm2,
+            )
+            lw.down_fp8, lw.down_s = sq_projection(i, "down", sd[lp + "mlp.down_proj.weight"])
+            lw.gateup_s = None
+        else:
+            gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
+            up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
+            lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
+            lw.gateup_s   = scales(gate_s, up_s)
+            lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
-            q_fp8, q_s = q_row_shard(ap + "q_proj.weight")
-            k_fp8, k_s = q_row_shard(ap + "k_proj.weight")
-            v_fp8, v_s = q_row_shard(ap + "v_proj.weight")
-            # Merge Q/K/V into one matmul; per-column scale_b preserves individual scales.
-            lw.qkv_fp8 = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
-            lw.qkv_s   = scales(q_s, k_s, v_s)
-            lw.o_fp8, lw.o_s = q_col_shard(ap + "o_proj.weight")
+            if int8_sq:
+                lw.qkv_fp8, lw.norm1 = sq_projection(
+                    i, "qkv", sd[ap + "q_proj.weight"], sd[ap + "k_proj.weight"], sd[ap + "v_proj.weight"],
+                    norm=lw.norm1,
+                )
+                lw.o_fp8, lw.o_s = sq_projection(i, "o", sd[ap + "o_proj.weight"])
+                lw.qkv_s = None
+            else:
+                q_fp8, q_s = q_row_shard(ap + "q_proj.weight")
+                k_fp8, k_s = q_row_shard(ap + "k_proj.weight")
+                v_fp8, v_s = q_row_shard(ap + "v_proj.weight")
+                # Merge Q/K/V into one matmul; per-column scale_b preserves individual scales.
+                lw.qkv_fp8 = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
+                lw.qkv_s   = scales(q_s, k_s, v_s)
+                lw.o_fp8, lw.o_s = q_col_shard(ap + "o_proj.weight")
             lw.qn = t(ap + "q_norm.weight")
             lw.kn = t(ap + "k_norm.weight")
         else:
@@ -632,17 +700,27 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             qkv_sharded = shard_gdn_qkv(
                 sd[dp + "in_proj_qkv.weight"], DN_KEY_HEADS, DN_VAL_HEADS, DN_DIM, tp_rank, tp_size
             )
-            qkv_fp8, qkv_s = pack(qkv_sharded.to(DTYPE).to(DEVICE))
-            z_fp8,   z_s   = q_row_shard(dp + "in_proj_z.weight")
-            b_fp8,   b_s   = q_row_shard(dp + "in_proj_b.weight")
-            a_fp8,   a_s   = q_row_shard(dp + "in_proj_a.weight")
-            lw.in_fp8 = torch.cat([qkv_fp8, z_fp8, b_fp8, a_fp8], dim=0)
-            lw.in_s   = scales(qkv_s, z_s, b_s, a_s)
-            lw.in_split = (qkv_fp8.shape[0], z_fp8.shape[0], b_fp8.shape[0])
-            lw.out_fp8, lw.out_s  = q_col_shard(dp + "out_proj.weight")
+            if int8_sq:
+                z = sd[dp + "in_proj_z.weight"]
+                b = sd[dp + "in_proj_b.weight"]
+                lw.in_fp8, lw.norm1 = sq_projection(
+                    i, "in", qkv_sharded, z, b, sd[dp + "in_proj_a.weight"], norm=lw.norm1,
+                )
+                lw.in_split = (qkv_sharded.shape[0], z.shape[0], b.shape[0])
+                lw.in_s = None
+                lw.out_fp8, lw.out_s = sq_projection(i, "out", sd[dp + "out_proj.weight"])
+            else:
+                qkv_fp8, qkv_s = pack(qkv_sharded.to(DTYPE).to(DEVICE))
+                z_fp8,   z_s   = q_row_shard(dp + "in_proj_z.weight")
+                b_fp8,   b_s   = q_row_shard(dp + "in_proj_b.weight")
+                a_fp8,   a_s   = q_row_shard(dp + "in_proj_a.weight")
+                lw.in_fp8 = torch.cat([qkv_fp8, z_fp8, b_fp8, a_fp8], dim=0)
+                lw.in_s   = scales(qkv_s, z_s, b_s, a_s)
+                lw.in_split = (qkv_fp8.shape[0], z_fp8.shape[0], b_fp8.shape[0])
+                lw.out_fp8, lw.out_s  = q_col_shard(dp + "out_proj.weight")
         w.layers.append(lw)
 
-    # MTP head (FP8 projections, BF16 norms; attn & MLP sharded identically to trunk)
+    # MTP uses the same native BF16 or FP8 packing as the output head.
     mp = "mtp."
     ap = mp + "layers.0.self_attn."
     w.mtp = W()
@@ -750,17 +828,22 @@ class Req:
 # ── prefill helpers ───────────────────────────────────────────────────────────
 def _decode_linear(x, weight, scale):
     if scale is None:
+        if isinstance(weight, Int8LinearWeight):
+            return int8_sq_decode_linear(x, weight)
         return F.linear(x, weight)
     return fp8w_bf16a_gemm(x, weight, scale)
 
 
 def _prefill_uses_bf16_activations(weight_scale):
+    # Packed INT8 projections get BF16 inputs before internal row quantization.
     return weight_scale is None or (not _ARCH_PROFILE.is_rocm and _ARCH_PROFILE.capability < (8, 9))
 
 
 def _prefill_linear(x, activation_scale, weight, weight_scale, return_scaled=False):
     if activation_scale is not None:
         return _fp8_linear_or_raw(x, activation_scale, weight, weight_scale, raw_ok=return_scaled)
+    if isinstance(weight, Int8LinearWeight) and x.numel() // x.shape[-1] > 4:
+        return int8_sq_prefill_linear(x, weight)
     if weight_scale is None or x.numel() // x.shape[-1] <= 4:
         return _decode_linear(x, weight, weight_scale)
     # Ampere W8A16 prefill uses cuBLAS on BF16 weights and a per-output scale.
@@ -1141,7 +1224,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    if w.weight_dtype == "bf16" or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
+    if w.weight_dtype in ("bf16", "int8_sq") or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
         down = None
         for i, lw in enumerate(w.layers):
             x, down = layer_decode(x, down, lw, ex, i, cos, sin)
@@ -1609,6 +1692,9 @@ class GraphExecutor:
     def __init__(self, w, max_len=MAX_LEN, tp_ctx=None, run_setup_graph: bool = True):
         self.max_len = max_len
         self.w = w
+        self.reasoning_max_tokens = config.get_int("REASONING_MAX_TOKENS")
+        if self.reasoning_max_tokens < 0:
+            raise ValueError("REASONING_MAX_TOKENS must be nonnegative")
         self._tp2_coord = None
         if tp_ctx is not None:
             self.tp_ctx = tp_ctx
@@ -1647,6 +1733,8 @@ class GraphExecutor:
         if config.get_bool("ACTION_GRAMMAR"):
             from sash.kernels.action_grammar_gpu import make_grammar
             self.action_grammar = make_grammar(MODEL_PATH, VOCAB, w)
+        # The server replaces the Qwen template count with the tokenizer's actual count.
+        self.reasoning_min_action_tokens = 8 + (NUM_CHUNK - 1 if self.action_grammar is not None else 0)
         self.spec_seed = torch.zeros((), dtype=torch.int64, device=DEVICE)
         self.spec_counter = torch.zeros((), dtype=torch.int64, device=DEVICE)
         begin_sampling_request(self.spec_seed, self.spec_counter)
@@ -2180,6 +2268,8 @@ class GraphExecutor:
         self._mtp_prefill_rope_pos = checkpoint["mtp_prefill_rope_pos"]
         self._step_kv_rows = checkpoint["step_kv_rows"]
         self.tail_unbacked = checkpoint["tail_unbacked"]
+        if "prefill_hidden" in checkpoint:
+            self._prefill_hidden.copy_(checkpoint["prefill_hidden"])
         if getattr(self, "_tp2_coord", None) is not None:
             self._tp2_coord.restore_decode_start()
 
@@ -2194,7 +2284,7 @@ class GraphExecutor:
         return (torch.cat([self.rope_cos[idx:], self.rope_cos[:T - tail]]),
                 torch.cat([self.rope_sin[idx:], self.rope_sin[:T - tail]]))
 
-    def truncate_step(self, req, keep: int) -> None:
+    def truncate_step(self, req, keep: int, *, force_mtp_rollback: bool = False) -> None:
         """Roll the step that just ran back to its first `keep` tokens.
 
         decode_step_spec4 commits every token it emits, but the caller only finds out
@@ -2226,15 +2316,13 @@ class GraphExecutor:
                     self._restore_slot(keep - 1, rec_srcs=rec_srcs)
                 else:
                     self._restore_slot(keep - 1)
-        if MTP_ROLLBACK and getattr(self, "_last_step_accept_count", None) is not None:
-            idx = max(keep - 2, 0)
-            chain_entries = getattr(self, "_last_step_chain_entries", 2)
-            acc_kept = min(self._last_step_accept_count, chain_entries)
-            drop_mtp = max(0, acc_kept - idx - 1) + 1
-            if drop_mtp > 0:
-                self.mtp_seq -= drop_mtp
-                if hasattr(self, "_mtp_seq_cpu"):
-                    self._mtp_seq_cpu -= drop_mtp
+        if (MTP_ROLLBACK or force_mtp_rollback) and orig_last_acc is not None:
+            entries = min(orig_last_acc, orig_chain) if MTP_ROLLBACK else orig_chain
+            kept_entries = keep - 1 if force_mtp_rollback else max(keep - 1, 1)
+            drop_mtp = max(0, entries - kept_entries) + 1
+            self.mtp_seq -= drop_mtp
+            if orig_mtp_seq_cpu is not None:
+                self._mtp_seq_cpu -= drop_mtp
             self._last_step_accept_count = None
         self._step_kv_rows = keep
         if getattr(self, "_tp2_coord", None) is not None:
@@ -2242,6 +2330,7 @@ class GraphExecutor:
                 orig_pos, orig_rope, orig_step_kv_rows, orig_last_acc, orig_chain, keep,
                 mtp_seq_sync=orig_mtp_seq_cpu,
                 use_r2=orig_use_r2,
+                force_mtp_rollback=force_mtp_rollback,
             )
 
     @torch.inference_mode()
@@ -2263,7 +2352,7 @@ class GraphExecutor:
             if self.w.vit is not None and not getattr(self.w.vit, "tp_sharded", False):
                 patch_dim = int(self.w.vit.patch_w.shape[1])
                 grids = [(44, 80)]
-                if self.w.weight_dtype == "bf16" or (not self.arch.is_rocm and not self.arch.supports_fp8_mm):
+                if self.w.weight_dtype in ("bf16", "int8_sq") or (not self.arch.is_rocm and not self.arch.supports_fp8_mm):
                     grids.append((34, 60))
                 for h, w in grids:
                     pv = torch.zeros((h * w, patch_dim), dtype=DTYPE, device=DEVICE)
@@ -2281,7 +2370,7 @@ class GraphExecutor:
             req = Req()
 
             def _warm_pf(kv_pos: int, t_len: int, *, skip_lm: bool = False, mtp_cap: int | None = None):
-                if kv_pos + t_len > self.max_len:
+                if t_len < 1 or kv_pos + t_len > self.max_len:
                     return None
                 self.kv_seq.fill_(kv_pos)
                 req.pos = kv_pos
@@ -2299,6 +2388,16 @@ class GraphExecutor:
             # kv_start == 0 (unaligned + aligned, lm_head + skip_lm_head)
             _warm_pf(0, 893, skip_lm=False)
             _warm_pf(0, 896, skip_lm=True)
+
+            # INT8 decode/prefill dispatch and short continuations used to
+            # close a capped thought at either an aligned or unaligned slot.
+            if self.w.weight_dtype == "int8_sq":
+                for t_len in (1, 2, 3, 4, 5, 16, 17):
+                    _warm_pf(0, t_len, skip_lm=True)
+            if self.reasoning_max_tokens:
+                for kv_pos in (64, 65):
+                    for t_len in (1, 2):
+                        _warm_pf(kv_pos, t_len, skip_lm=True)
 
             # Reasoning-compaction / capped-MTP prefill epilogue tail slices: cover all (SA_ptr:16 vs :4) x (M=1, M%16!=0, M%16==0).
             _warm_pf(0, 65, skip_lm=True, mtp_cap=0)
@@ -2604,7 +2703,8 @@ class GraphExecutor:
         return torch.tensor([ids], dtype=torch.long, device=DEVICE)
 
     @torch.inference_mode()
-    def prefill(self, req, input_ids, pixel_values=None, grid_thw=None, *, keep_hidden_tail=0, reply_start=False):
+    def prefill(self, req, input_ids, pixel_values=None, grid_thw=None, *, keep_hidden_tail=0,
+                reply_start=False, reply_continuation=False):
         """Append prompt tokens, returning logits and a deferred draft (None).
 
         With keep_hidden_tail=K, the second result is the normalized [1,K,H] tail.
@@ -2614,13 +2714,21 @@ class GraphExecutor:
         First-token policy belongs to the caller. The first decode step seeds
         MTP from that exact token. Prefills that only close a turn or append more
         prompt text therefore consume no draft RNG and create no draft entries.
+        A forced reply continuation skips logits and keeps the original retry boundary.
         """
         if type(keep_hidden_tail) is not int or not 0 <= keep_hidden_tail <= input_ids.shape[1]:
             raise ValueError("keep_hidden_tail must be an integer within the input token count")
-        self._decode_start_checkpoint = None
         kv_fill = req.pos
         assert kv_fill + input_ids.shape[1] <= self.max_len, \
             f"KV buffer full: {kv_fill} + {input_ids.shape[1]} exceeds max_len {self.max_len}"
+        if reply_continuation:
+            checkpoint = getattr(self, "_decode_start_checkpoint", None)
+            if checkpoint is not None and "prefill_hidden" not in checkpoint:
+                checkpoint["prefill_hidden"] = self._prefill_hidden.clone()
+            turn_vision = getattr(self, "_last_turn_vision", None)
+            self._next_prefill_skip_lm_head = True
+        else:
+            self._decode_start_checkpoint = None
         coord = getattr(self, "_tp2_coord", None)
         if coord is not None:
             vis_ov = getattr(self, "_next_prefill_vision_embeds", None)
@@ -2642,6 +2750,7 @@ class GraphExecutor:
                 bool(getattr(self, "_next_prefill_skip_lm_head", False)),
                 p2p_vis_rows=p2p_vis_rows,
                 mtp_seq_sync=getattr(self, "_mtp_seq_cpu", None),
+                reply_continuation=reply_continuation,
             )
         try:
             hidden, logits = _prefill(input_ids, self, req, pixel_values, grid_thw,
@@ -2659,6 +2768,8 @@ class GraphExecutor:
             raise
         if coord is not None:
             coord.wait_prefill()
+        if reply_continuation:
+            self._last_turn_vision = turn_vision
         return logits, hidden if keep_hidden_tail else None
 
     def _ensure_mtp_prefill(self, req, first_id, draft_id):
@@ -2702,6 +2813,10 @@ class GraphExecutor:
 
 
         first_tok_int = tok_id.item()
+        cap = int(getattr(self, "reasoning_max_tokens", 0)) if first_tok_int == st.THOUGHT_START_ID else 0
+        cap_at = 0
+        if cap > 0 and max_new_tokens >= cap + 2 + self.reasoning_min_action_tokens:
+            cap_at = cap + 1  # The opening delimiter is outside the thought budget.
         draft     = init_draft
         if max_new_tokens > 1:
             self.temperature_phase.zero_()
@@ -2751,6 +2866,8 @@ class GraphExecutor:
             for idx, tok in enumerate(emitted):
                 generated.append(self._emitted_token_ids[idx])
                 phase_metrics.observe(generated[-1])
+                if cap_at and generated[-1] == st.THOUGHT_END_ID:
+                    cap_at = 0
                 if _done(generated[-1]) or len(generated) >= max_new_tokens:
                     # Slots 0..idx+1 of this step back [confirm, e0..e_idx].  Anything
                     # emitted after e_idx was sampled past the stop and must not stay
@@ -2764,10 +2881,39 @@ class GraphExecutor:
                         on_tokens(self._emitted_token_ids[:idx + 1])
                     _store(step_count)
                     return generated[:max_new_tokens], accepted / drafted, drafted
-            if on_tokens is not None:
-                on_tokens(self._emitted_token_ids[:len(emitted)])
-            confirm = emitted[-1]
-            draft   = next_draft
+                if cap_at and len(generated) == cap_at:
+                    if (idx + 1 < len(emitted)
+                            and self._emitted_token_ids[idx + 1] == st.THOUGHT_END_ID):
+                        # This speculative step already produced a natural close.
+                        continue
+                    append_ids = [st.THOUGHT_END_ID]
+                    if idx + 1 < len(emitted):
+                        self.truncate_step(req, idx + 2, force_mtp_rollback=True)
+                    else:
+                        if not MTP_ROLLBACK and n_acc < self._last_step_chain_entries:
+                            # The valid next proposal follows rejected MTP entries.
+                            self.truncate_step(req, idx + 1, force_mtp_rollback=True)
+                        append_ids.insert(0, generated[-1])
+                    self.prefill(req, confirm.new_tensor([append_ids], dtype=torch.long), reply_continuation=True)
+                    self.temperature_phase.zero_()
+                    self._phase_cpu = False
+                    if self.action_grammar is not None:
+                        self.action_grammar.reset()
+                    closing = [st.THOUGHT_END_ID, st.ACTION_START_ID]
+                    generated.extend(closing)
+                    for tid in closing:
+                        phase_metrics.observe(tid)
+                    if on_tokens is not None:
+                        on_tokens(self._emitted_token_ids[:idx + 1] + closing)
+                    confirm = confirm.new_tensor([[st.ACTION_START_ID]], dtype=torch.long)
+                    draft = None
+                    cap_at = 0
+                    break
+            else:
+                if on_tokens is not None:
+                    on_tokens(self._emitted_token_ids[:len(emitted)])
+                confirm = emitted[-1]
+                draft   = next_draft
 
         self.last_finish_reason = (
             "stop" if _done(generated[-1]) else ("length" if len(generated) >= max_new_tokens else "stop")

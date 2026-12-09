@@ -115,6 +115,18 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">模型微调时的上下文长度；在此长度以内，RoPE 位置编码处于训练分布范围内。 <em>（高级）</em></td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SMOOTHQUANT_<wbr>SCALES_<wbr>PATH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">INT8 SmoothQuant 校准表，支持 .pt 和 .safetensors。默认依次在 MODEL_<wbr>PATH 和 /<wbr>app/<wbr>cache 查找 smoothquant_<wbr>scales.pt。identity 使用全 1 缩放，适合基准对照。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SMOOTHQUANT_<wbr>ALPHA</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0.5</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">SmoothQuant 迁移系数，取值范围为 [0, 1]。显式设置会覆盖校准表保存的 alpha。 <em>（高级）</em></td>
+    </tr>
   </tbody>
 </table>
 
@@ -160,6 +172,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">推理模式下，在响应发送后执行上下文压缩、动作窗口滑动和 MTP 缓存裁剪。</td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">REASONING_<wbr>MAX_<wbr>TOKENS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">回复预算足以生成完整动作时，对思考 token 数应用软上限。0 表示不限制。</td>
+    </tr>
   </tbody>
 </table>
 
@@ -192,6 +210,18 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">32</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">VISION_<wbr>FEATURE_<wbr>CACHE 最多保留的帧数。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VISION_<wbr>CACHE_<wbr>SIMILARITY_<wbr>THRESHOLD</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0.0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">单张动作帧感知复用允许的平均块差。0 表示只接受字节精确命中。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VISION_<wbr>CACHE_<wbr>MAX_<wbr>REUSE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">4</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">连续感知复用的帧数上限，达到上限后重新运行 ViT。 <em>（高级）</em></td>
     </tr>
   </tbody>
 </table>
@@ -454,6 +484,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">允许 include_<wbr>reasoning_<wbr>context_<wbr>images 返回 Base64 编码的原始图像帧。</td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ACTION_<wbr>SLICE_<wbr>STREAMING</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">允许客户端请求通过 SSE 增量接收动作切片。</td>
+    </tr>
   </tbody>
 </table>
 
@@ -503,10 +539,16 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM86_<wbr>OPT_<wbr>PROFILE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int8_<wbr>sq</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">SM89 之前的 NVIDIA GPU 预设。bf16 和 int8_<wbr>sq 为未显式设置的选项启用 Ampere 优化。支持原生 FP8 的 GPU 和 ROCm 会忽略此预设。</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">WEIGHT_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int8_<wbr>sq</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">投影权重精度。auto 在支持原生 FP8 MMA 的 GPU 上选择 FP8，在其他 GPU 上直载原始 BF16。Ampere 可显式选择 fp8 以节省显存。BF16 权重要求 TP_<wbr>SIZE=1。</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">投影权重精度。auto 在支持原生 FP8 MMA 的 GPU 上选择 FP8，在其他 GPU 上直载原始 BF16。int8_<wbr>sq 在 SM89 之前的 NVIDIA GPU 上对 LLM 主干应用 SmoothQuant。BF16 和 int8_<wbr>sq 要求 TP_<wbr>SIZE=1。</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>

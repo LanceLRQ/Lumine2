@@ -143,6 +143,10 @@ def resolve_arch_profile(
         arch_name = "sm90" if is_90 else ("sm120" if is_120 else "generic")
         fp8_mm = bool(supports_fp8_mm) if supports_fp8_mm is not None else (cap >= (8, 9))
     weight_dtype = config.get_str("WEIGHT_DTYPE", environ=env)
+    if weight_dtype == "int8_sq" and not config.is_sm86_profile_device(
+        cap, is_rocm=is_rocm, supports_fp8_mm=fp8_mm,
+    ):
+        weight_dtype = "auto"
     if weight_dtype == "auto":
         weight_dtype = "fp8" if fp8_mm else "bf16"
     tp_size = config.get_int("TP_SIZE", environ=env)

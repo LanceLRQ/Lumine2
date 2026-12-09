@@ -25,6 +25,7 @@ KINDS = ("bool", "int", "float", "str", "path")
 _TRUE = frozenset({"1", "true", "on", "yes"})
 _FALSE = frozenset({"0", "false", "off", "no", ""})
 _DISABLED = frozenset({"", "0", "off", "none", "false"})
+_INITIAL_ENV_KEYS = frozenset(os.environ)
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,14 @@ SETTINGS: tuple[Setting, ...] = (
        "Context length the checkpoint was fine-tuned at; RoPE is in-distribution up to here.",
        "模型微调时的上下文长度；在此长度以内，RoPE 位置编码处于训练分布范围内。",
        advanced=True),
+    _s("SMOOTHQUANT_SCALES_PATH", "path", None, MODEL,
+       "INT8 SmoothQuant calibration (.pt or .safetensors). Default search: MODEL_PATH, then /app/cache, "
+       "for smoothquant_scales.pt. identity uses unit scales for comparison.",
+       "INT8 SmoothQuant 校准表，支持 .pt 和 .safetensors。默认依次在 MODEL_PATH 和 /app/cache 查找 "
+       "smoothquant_scales.pt。identity 使用全 1 缩放，适合基准对照。", advanced=True),
+    _s("SMOOTHQUANT_ALPHA", "float", "0.5", MODEL,
+       "SmoothQuant migration strength in [0, 1]. An explicit value overrides the calibration artifact's alpha.",
+       "SmoothQuant 迁移系数，取值范围为 [0, 1]。显式设置会覆盖校准表保存的 alpha。", advanced=True),
     # ── context ──────────────────────────────────────────────────────────────
     _s("ACTION_WINDOW_FRAMES", "int", None, CONTEXT,
        "Frames kept in context, including the current one (default of --action-window-frames; "
@@ -93,6 +102,16 @@ SETTINGS: tuple[Setting, ...] = (
     _s("VISION_CACHE_MAX_ENTRIES", "int", "32", CONTEXT,
        "Frames kept by VISION_FEATURE_CACHE.",
        "VISION_FEATURE_CACHE 最多保留的帧数。", advanced=True),
+    _s("VISION_CACHE_SIMILARITY_THRESHOLD", "float", "0.0", CONTEXT,
+       "Mean patch difference allowed for approximate reuse of one action frame. "
+       "0 enables byte-exact cache hits only.",
+       "单张动作帧感知复用允许的平均块差。0 表示只接受字节精确命中。", advanced=True),
+    _s("VISION_CACHE_MAX_REUSE", "int", "4", CONTEXT,
+       "Maximum consecutive approximate frame hits before refreshing ViT.",
+       "连续感知复用的帧数上限，达到上限后重新运行 ViT。", advanced=True),
+    _s("REASONING_MAX_TOKENS", "int", "0", CONTEXT,
+       "Soft cap on thought tokens when the reply has space for a complete action. 0 disables.",
+       "回复预算足以生成完整动作时，对思考 token 数应用软上限。0 表示不限制。"),
     # ── sampling ─────────────────────────────────────────────────────────────
     _s("REASONING_TEMPERATURE", "float", "1.0", SAMPLING, "Target temperature inside thoughts.",
        "目标模型生成思考内容时的采样温度。"),
@@ -155,6 +174,9 @@ SETTINGS: tuple[Setting, ...] = (
     _s("ALLOW_CONTEXT_IMAGE_ECHO", "bool", "0", SERVER,
        "Allow include_reasoning_context_images to return raw base64 frames.",
        "允许 include_reasoning_context_images 返回 Base64 编码的原始图像帧。"),
+    _s("ACTION_SLICE_STREAMING", "bool", "0", SERVER,
+       "Allow clients to request incremental SSE action slices.",
+       "允许客户端请求通过 SSE 增量接收动作切片。"),
     _s("OMP_NUM_THREADS", "int", "8", SERVER, "CPU threads of torch and the image libraries.",
        "PyTorch 和图像处理库使用的 CPU 线程数。",
        advanced=True),
@@ -162,12 +184,18 @@ SETTINGS: tuple[Setting, ...] = (
        "Skip the startup Triton warmup (first requests will JIT-compile).",
        "跳过启动时的 Triton 预热；最初的请求将触发即时编译（JIT）。", advanced=True),
     # ── kernels and hardware ─────────────────────────────────────────────────
+    _s("SM86_OPT_PROFILE", "str", "off", HARDWARE,
+       "Single-GPU pre-SM89 NVIDIA preset. bf16 and int8_sq enable Ampere optimizations for unset "
+       "settings. Native FP8 GPUs and ROCm ignore this preset.",
+       "SM89 之前的 NVIDIA GPU 预设。bf16 和 int8_sq 为未显式设置的选项启用 Ampere 优化。"
+       "支持原生 FP8 的 GPU 和 ROCm 会忽略此预设。",
+       choices=("off", "bf16", "int8_sq")),
     _s("WEIGHT_DTYPE", "str", "auto", HARDWARE,
        "Projection weights. auto selects FP8 on native FP8 MMA GPUs and original BF16 elsewhere. "
-       "On Ampere, use fp8 explicitly to reduce memory. BF16 weights require TP_SIZE=1.",
+       "int8_sq uses SmoothQuant for the LLM trunk on pre-SM89 NVIDIA GPUs. BF16 and int8_sq require TP_SIZE=1.",
        "投影权重精度。auto 在支持原生 FP8 MMA 的 GPU 上选择 FP8，在其他 GPU 上直载原始 BF16。"
-       "Ampere 可显式选择 fp8 以节省显存。BF16 权重要求 TP_SIZE=1。",
-       choices=("auto", "fp8", "bf16")),
+       "int8_sq 在 SM89 之前的 NVIDIA GPU 上对 LLM 主干应用 SmoothQuant。BF16 和 int8_sq 要求 TP_SIZE=1。",
+       choices=("auto", "fp8", "bf16", "int8_sq")),
     _s("KV_CACHE_DTYPE", "str", "auto", HARDWARE,
        "auto selects bf16 on pre-SM89 NVIDIA GPUs and fp8 elsewhere. fp8 uses the architecture's FP8 layout (paged on "
        "SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values "
@@ -308,11 +336,26 @@ def get_float(name: str, environ=None) -> float:
 _GETTERS = {"bool": get_bool, "int": get_int, "float": get_float, "str": get_str, "path": get_str}
 
 
+def was_explicitly_set(name: str) -> bool:
+    return name in _INITIAL_ENV_KEYS
+
+
+def environment_with_overrides(**values: str) -> dict[str, str]:
+    """Build a child process environment honoring these explicit settings."""
+    return {**os.environ, **values}
+
+
 def validate(environ=None) -> None:
     """Parse every setting that has a value, so a typo fails at startup, not mid-run."""
     for setting in SETTINGS:
         if _raw(setting.name, environ) is not None:
             _GETTERS[setting.kind](setting.name, environ=environ)
+    if not 0 <= get_float("SMOOTHQUANT_ALPHA", environ=environ) <= 1:
+        raise ValueError("SMOOTHQUANT_ALPHA must be in [0, 1]")
+    if get_float("VISION_CACHE_SIMILARITY_THRESHOLD", environ=environ) < 0:
+        raise ValueError("VISION_CACHE_SIMILARITY_THRESHOLD must be nonnegative")
+    if get_int("VISION_CACHE_MAX_REUSE", environ=environ) < 0:
+        raise ValueError("VISION_CACHE_MAX_REUSE must be nonnegative")
 
 
 # ── defaults ─────────────────────────────────────────────────────────────────
@@ -324,17 +367,22 @@ def _module_installed(name: str) -> bool:
 
 def recommended_backend() -> str:
     """FA3 only builds for Hopper; ROCm and flash-attn-less installs fall back to portable."""
+    ampere_fa2 = (Path(sys.prefix) / ".flash-attn-sm80").is_file()
     try:
         import torch
         if getattr(torch.version, "hip", None) is not None:
             return "portable"
-        if torch.cuda.is_available() and torch.cuda.get_device_capability() != (9, 0):
-            return "fa2" if _module_installed("flash_attn") else "portable"
+        if torch.cuda.is_available():
+            cap = torch.cuda.get_device_capability()
+            if cap != (9, 0):
+                if ampere_fa2 and not (8, 0) <= cap < (8, 9):
+                    return "portable"
+                return "fa2" if _module_installed("flash_attn") else "portable"
     except Exception:
         pass
     if _module_installed("flash_attn_interface"):
         return "fa3"
-    return "fa2" if _module_installed("flash_attn") else "portable"
+    return "fa2" if not ampere_fa2 and _module_installed("flash_attn") else "portable"
 
 
 def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
@@ -353,6 +401,54 @@ def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
         if setting.default is not None:
             env.setdefault(setting.name, setting.default)
     validate(env)
+
+
+def is_sm86_profile_device(capability, *, is_rocm=False, supports_fp8_mm=None) -> bool:
+    return (not is_rocm and not supports_fp8_mm and capability not in (None, (0, 0))
+            and capability < (8, 9))
+
+
+def resolve_sm86_profile_defaults(profile, *, capability, is_rocm=False, supports_fp8_mm=None):
+    profile = get_str("SM86_OPT_PROFILE", environ={"SM86_OPT_PROFILE": profile})
+    if profile == "off" or not is_sm86_profile_device(
+        capability, is_rocm=is_rocm, supports_fp8_mm=supports_fp8_mm,
+    ):
+        return {}
+    return {
+        "WEIGHT_DTYPE": profile,
+        "PINNED_EMBED_OFFLOAD": "1",
+        "VISION_FEATURE_CACHE": "1",
+        "VISION_CACHE_SIMILARITY_THRESHOLD": "0.008",
+        "VISION_CACHE_MAX_REUSE": "4",
+        "ACTION_SLICE_STREAMING": "1",
+        "REASONING_MAX_TOKENS": "96",
+        "ACTION_WINDOW_FRAMES": "60",
+        "FORCE_THINKING_STEPS": "60",
+    }
+
+
+def apply_sm86_profile(profile=None, *, capability, is_rocm=False, supports_fp8_mm=None,
+                       environ: MutableMapping[str, str] | None = None) -> bool:
+    """Apply the startup preset after the device and CLI choice are known."""
+    env = os.environ if environ is None else environ
+    selected = get_str("SM86_OPT_PROFILE", environ=env) if profile is None else profile
+    defaults = resolve_sm86_profile_defaults(
+        selected, capability=capability, is_rocm=is_rocm, supports_fp8_mm=supports_fp8_mm,
+    )
+    if profile is not None:
+        env["SM86_OPT_PROFILE"] = selected
+    if not defaults:
+        if selected != "off":
+            print(f"[sash] SM86_OPT_PROFILE={selected} ignored on native-FP8/non-Ampere GPU",
+                  file=sys.stderr, flush=True)
+        return False
+    for name, value in defaults.items():
+        # The import-time registry already populated static defaults. Free
+        # these slots only when the process did not supply them.
+        if environ is None and not was_explicitly_set(name) and env.get(name) == BY_NAME[name].default:
+            env.pop(name, None)
+        env.setdefault(name, value)
+    return True
 
 
 def snapshot(environ=None) -> dict[str, str | None]:

@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        INSTALL_FLASH_ATTN: ${INSTALL_FLASH_ATTN:-0}
     image: lumine2-server:cu130
     container_name: lumine2-server
     restart: unless-stopped
@@ -16,11 +18,24 @@ services:
     environment:
       - PYTHONPATH=/app/server
       - MODEL_PATH=/app/models/Lumine2
-      - WEIGHT_DTYPE=${WEIGHT_DTYPE:-auto}
-      - PINNED_EMBED_OFFLOAD=${PINNED_EMBED_OFFLOAD:-1}
-      - ATTENTION_BACKEND=${ATTENTION_BACKEND:-portable}
+      # RTX 3090: SM86_OPT_PROFILE=bf16 docker compose up
+      # With a calibration table: SM86_OPT_PROFILE=int8_sq docker compose up
+      - SM86_OPT_PROFILE=${SM86_OPT_PROFILE:-off}
+      - SMOOTHQUANT_SCALES_PATH=${SMOOTHQUANT_SCALES_PATH:-}
+      - SMOOTHQUANT_ALPHA
+      - ATTENTION_BACKEND=${ATTENTION_BACKEND:-}
       - KV_CACHE_DTYPE=${KV_CACHE_DTYPE:-auto}
-      - VISION_FEATURE_CACHE=${VISION_FEATURE_CACHE:-1}
+      # Pass through only explicit settings so sash can apply the selected preset.
+      # Registry defaults: WEIGHT_DTYPE=auto; opt-in switches and threshold=0.
+      - WEIGHT_DTYPE
+      - PINNED_EMBED_OFFLOAD
+      - VISION_FEATURE_CACHE
+      - VISION_CACHE_SIMILARITY_THRESHOLD
+      - VISION_CACHE_MAX_REUSE
+      - ACTION_SLICE_STREAMING
+      - REASONING_MAX_TOKENS
+      - ACTION_WINDOW_FRAMES
+      - FORCE_THINKING_STEPS
       - MAX_LEN=${MAX_LEN:-32768}
       - SERVER_HOST=0.0.0.0
       - PORT=8000

@@ -44,7 +44,7 @@ import traceback
 import uuid
 
 from sash.protocol.reasoning_history import ReasoningHistory, check_thought_format
-from sash.protocol.action_validation import validate_action_reply
+from sash.protocol.action_validation import NUM_CHUNK, validate_action_reply
 from sash.protocol.action_only import (
     PROTOCOL_VERSION as ACTION_ONLY_PROTOCOL_VERSION,
     FORBIDDEN_MARKERS,
@@ -183,7 +183,9 @@ def _event_summary(e: dict) -> str:
     if ev == "startup":
         return (f"model={e['model_path']}  max_len={e['max_len']}  device={e['device']}  "
                 f"gpu={e.get('gpu', 'unknown')}  weight_dtype={e.get('weight_dtype')}  "
-                f"pinned_embed_offload={e.get('pinned_embed_offload')}")
+                f"pinned_embed_offload={e.get('pinned_embed_offload')}  "
+                f"sm86_opt_profile={e.get('sm86_opt_profile')}  "
+                f"sm86_opt_profile_active={e.get('sm86_opt_profile_active')}")
     if ev == "async_context_compact":
         return f"turn={e['turn']}  compact_ms={e['compact_ms']}  kv={e['kv_after']}"
     return str(e)
@@ -226,6 +228,11 @@ def _describe_gpu(device: torch.device) -> dict:
 def init_engine() -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
     global _weights, _executor, _gpu_info, _processor, _ip, _ps, _ms, _tps, _ev
+    global _sm86_opt_profile_active
+    if _sm86_opt_profile_active is None:
+        _sm86_opt_profile_active = (
+            config.get_str("SM86_OPT_PROFILE") != "off" and engine.configure_sm86_profile()
+        )
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
     _weights = engine.load_weights(MODEL_PATH)
     _executor = GraphExecutor(_weights)
@@ -235,6 +242,8 @@ def init_engine() -> None:
     _ps, _ms, _tps = _ip.patch_size, _ip.merge_size, _ip.temporal_patch_size
     _ev = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
     special_tokens.validate(_processor.tokenizer)
+    if config.get_int("REASONING_MAX_TOKENS"):
+        _executor.reasoning_min_action_tokens = _min_action_tokens(grammar=_executor.action_grammar is not None)
     if getattr(_executor, "_tp2_coord", None) is not None:
         import atexit
         atexit.register(_executor._tp2_coord.shutdown)
@@ -326,6 +335,8 @@ _tp2_health_cache: dict | None = None
 _context_compact_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctx-compact")
 _predecoded_tls = threading.local()
 _action_slice_stream = ContextVar("action_slice_stream", default=None)
+_sm86_opt_profile_active = None
+_vision_cache = None
 
 
 def _cuda_sync() -> None:
@@ -1157,9 +1168,10 @@ def _prefill_and_decode(
 _MINIMUM_ACTION_TEMPLATE = "<|action_start|>0 0 0<|action_sep|><|action_end|>"
 
 
-def _min_action_tokens() -> int:
+def _min_action_tokens(*, grammar: bool = False) -> int:
     """Minimum token count required to express a complete valid action block."""
-    return max(1, len(_processor.tokenizer.encode(_MINIMUM_ACTION_TEMPLATE, add_special_tokens=False)))
+    tokens = _processor.tokenizer.encode(_MINIMUM_ACTION_TEMPLATE, add_special_tokens=False)
+    return max(1, len(tokens)) + (NUM_CHUNK - 1 if grammar else 0)
 
 
 def _decode_with_format_guard(first_tok, draft, max_tokens, action_only=False):
@@ -2150,7 +2162,7 @@ async def chat_completions(request: Request):
             kwargs = dict(parse_ms=parse_ms, predecoded=predecoded, action_only=action_only,
                           include_ctx=include_ctx, allow_ctx_images=allow_ctx_images,
                           request_started=t_parse)
-            if stream_slices:
+            if stream_slices and config.get_bool("ACTION_SLICE_STREAMING"):
                 queue = asyncio.Queue()
                 disconnected = threading.Event()
 
@@ -2504,7 +2516,7 @@ async def health():
             "action_only_supported": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,
             "action_only_streaming_supported": True,
-            "action_slice_streaming_supported": True,
+            **_optimization_fields(_ex_w),
             "action_only_forbidden_markers": list(FORBIDDEN_MARKERS),
             "action_format_guard_enabled": _action_format_guard_enabled(),
             "max_decode_retries": _max_decode_retries(),
@@ -2591,12 +2603,30 @@ async def health():
 
 # ── entry point ───────────────────────────────────────────────────────────────
 
+def _optimization_fields(weights):
+    return {
+        "sm86_opt_profile": config.get_str("SM86_OPT_PROFILE"),
+        "sm86_opt_profile_active": bool(_sm86_opt_profile_active),
+        "action_slice_streaming_supported": config.get_bool("ACTION_SLICE_STREAMING"),
+        "vision_cache_similarity_threshold": config.get_float("VISION_CACHE_SIMILARITY_THRESHOLD"),
+        "vision_cache_max_reuse": config.get_int("VISION_CACHE_MAX_REUSE"),
+        "vision_cache_stats": dict(_vision_cache.stats) if _vision_cache is not None else None,
+        "reasoning_max_tokens": config.get_int("REASONING_MAX_TOKENS"),
+        "smoothquant_scales_path": (
+            getattr(weights, "smoothquant_scales_path", None)
+            if getattr(weights, "weight_dtype", None) == "int8_sq" else None
+        ),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host",            default="0.0.0.0")
     parser.add_argument("--port",            type=int, default=8000)
     parser.add_argument("--log-file",        default="server.jsonl",
                         help="Path for structured JSONL log (appended, never truncated)")
+    parser.add_argument("--sm86-profile", choices=config.BY_NAME["SM86_OPT_PROFILE"].choices,
+                        help="Override SM86_OPT_PROFILE on pre-SM89 NVIDIA GPUs")
     parser.add_argument("--idle-reset-secs", type=float, default=300.0,
                         help="Reset GDN/KV state after this many seconds of inactivity (default: 300; <= 0 disables)")
     parser.add_argument("--stateless",  action="store_true",
@@ -2663,6 +2693,10 @@ def main():
                 parser.error(f"{flag} has no effect with --no-reasoning")
     elif args.stateless:
         parser.error("reasoning mode requires incremental caching; omit --stateless or pass --no-reasoning")
+    global _sm86_opt_profile_active
+    _sm86_opt_profile_active = False
+    if args.sm86_profile is not None or config.get_str("SM86_OPT_PROFILE") != "off":
+        _sm86_opt_profile_active = engine.configure_sm86_profile(args.sm86_profile)
     # 在模型初始化前应用采样参数；子进程也会继承这些设置。
     # Apply sampling overrides before engine initialization, including child workers.
     for name in sampling_settings:
@@ -2703,12 +2737,19 @@ def main():
     _install_log_handlers(args.log_file)
     init_engine()
 
+    if config.get_bool("VISION_FEATURE_CACHE"):
+        mod = sys.modules.get(__name__)
+        if mod is not None:
+            from sash.vision_cache import install as install_vision_cache
+            install_vision_cache(mod, engine)
+
     _emit({
         "event":      "startup",
         "engine":     ENGINE,
         "attention_backend": engine.ATTENTION_BACKEND,
         "weight_dtype": getattr(_weights, "weight_dtype", None),
         "pinned_embed_offload": bool(getattr(_weights, "pinned_embed_offload", False)),
+        **_optimization_fields(_weights),
         "runtime_settings": config.snapshot(),
         "model_path": MODEL_PATH,
         "max_len":    _executor.max_len,
@@ -2745,11 +2786,6 @@ def main():
         },
     })
 
-    if config.get_bool("VISION_FEATURE_CACHE"):
-        mod = sys.modules.get(__name__)
-        if mod is not None:
-            from sash.vision_cache import install as install_vision_cache
-            install_vision_cache(mod, engine)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
