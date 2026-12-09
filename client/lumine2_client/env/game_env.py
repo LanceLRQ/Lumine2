@@ -5,6 +5,7 @@ use the foreground window. Capture, window focus and input come from the
 Windows or Linux backend modules.
 """
 
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes
 import math
@@ -397,6 +398,7 @@ class GeneralGameEnv(gym.Env):
                         raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
                     # Restore even a partly pressed slice before its caller
                     # resumes. Recheck each press in case focus is lost again.
+                    self._confine_pointer()
                     for key in held_keys:
                         self._check_stop()
                         if (not desktop.window_exists(self.game_hwnd) or
@@ -492,6 +494,12 @@ class GeneralGameEnv(gym.Env):
         if confine is not None and self.game_hwnd:
             confine(self.game_hwnd)
 
+    def _pointer_confinement(self):
+        confinement = getattr(desktop, "pointer_confinement", None)
+        if confinement is not None and self.game_hwnd:
+            return confinement(self.game_hwnd)
+        return nullcontext()
+
     def _execute_one_step(self, action):
         self._check_realtime_input()
         self._confine_pointer()
@@ -517,7 +525,8 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = inputs.move_mouse(x, y)
+            with self._pointer_confinement():
+                result = inputs.move_mouse(x, y)
             if result is False or result is None:
                 raise RuntimeError("Input mouse movement failed")
             self._confine_pointer()
