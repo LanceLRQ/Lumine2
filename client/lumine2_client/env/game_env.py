@@ -131,6 +131,7 @@ class GeneralGameEnv(gym.Env):
         self.frame_captured_monotonic = None
         self.frame_captured_at_unix = None
         self.frame_lock = threading.Lock()
+        self.frame_condition = threading.Condition(self.frame_lock)
         self.running = True
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.capture_closed = threading.Event()
@@ -240,11 +241,12 @@ class GeneralGameEnv(gym.Env):
     def _store_frame(self, frame):
         captured_monotonic, captured_at_unix = time.monotonic(), time.time()
         snapshot = frame.copy()
-        with self.frame_lock:
+        with self.frame_condition:
             self.frame_buffer = snapshot
             self.frame_num += 1
             self.frame_captured_monotonic = captured_monotonic
             self.frame_captured_at_unix = captured_at_unix
+            self.frame_condition.notify_all()
 
     def _capture_failed(self, error):
         self.capture_error = error
@@ -267,33 +269,47 @@ class GeneralGameEnv(gym.Env):
             if self.capture_closed.is_set():
                 raise RuntimeError("Screen capture closed")
             stale_age = None
-            with self.frame_lock:
+            with self.frame_condition:
                 if (self.frame_buffer is not None and
                         (after_frame_id is None or self.frame_num > after_frame_id) and
                         (captured_after is None or
                          (self.frame_captured_monotonic is not None and
                           self.frame_captured_monotonic >= captured_after))):
                     captured = self.frame_captured_monotonic
-                    if captured is None or self.frame_captured_at_unix is None:
+                    captured_at_unix = self.frame_captured_at_unix
+                    if captured is None or captured_at_unix is None:
                         raise RuntimeError("Screen capture frame has no capture timestamp")
                     age = max(0, time.monotonic() - captured)
                     if check_age and age > self.max_frame_age_seconds:
-                        stale_age = age
+                        if not stale_reported:
+                            stale_age = age
                     else:
-                        return self._crop_frame_to_window(self.frame_buffer.copy()), {
-                            "observation_captured_at_unix": self.frame_captured_at_unix,
-                            "observation_frame_id": self.frame_num,
-                            "observation_age_ms": age * 1000,
-                        }
-            if stale_age is not None and not stale_reported:
+                        frame, frame_id = self.frame_buffer, self.frame_num
+                        break
+                if stale_age is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        # Recheck stop and capture status even when no frame arrives.
+                        self.frame_condition.wait(min(0.05, remaining))
+                        continue
+            if stale_age is not None:
                 stale_reported = True
                 if on_stale is not None:
                     on_stale()
                 print(f"Screen capture frame is stale ({stale_age:.3f}s old); "
                       f"waiting up to {timeout:g}s for a fresh frame", flush=True)
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
-            self._wait(0.01)
+                if time.monotonic() < deadline:
+                    continue
+            raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
+
+        observation = self._crop_frame_to_window(frame)
+        if observation is frame:
+            observation = frame.copy()
+        return observation, {
+            "observation_captured_at_unix": captured_at_unix,
+            "observation_frame_id": frame_id,
+            "observation_age_ms": age * 1000,
+        }
 
     def observe(self):
         """Return the newest healthy game frame and its capture timestamps."""
