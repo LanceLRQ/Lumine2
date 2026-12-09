@@ -29,6 +29,7 @@ class Game:
         self.freshness = None
         self.change_scene = False
         self.stalled = False
+        self._action_check = None
 
     def _release_keys(self, keys):
         self.active_keys.difference_update(keys)
@@ -41,7 +42,11 @@ class Game:
         return Observation(round(self.time*100), self.time if self.freshness is None else self.freshness,
                            (255,) * 8 if self.change_scene else (level,) * 8)
 
-    def _assert_game_focus(self):
+    def _check_action_available(self):
+        if self._action_check is not None:
+            self._action_check()
+
+    def _assert_game_focus(self, *, check_action=None):
         pass
 
     def _check_realtime_input(self):
