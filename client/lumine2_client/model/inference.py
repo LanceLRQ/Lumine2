@@ -196,6 +196,13 @@ def process_frame(frame, *, frame_size=_USE_TARGET, metadata=None):
         resized = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
     else:
         resized = frame
+    if resized.ndim == 3 and resized.shape[2] == 4:
+        # Strip alpha channel after downscaling (2.25x-9x fewer pixels than full monitor);
+        # channel-independent bilinear interpolation keeps BGR pixels bit-identical.
+        if hasattr(cv2, "cvtColor") and hasattr(cv2, "COLOR_BGRA2BGR"):
+            resized = cv2.cvtColor(resized, cv2.COLOR_BGRA2BGR)
+        else:
+            resized = np.ascontiguousarray(resized[:, :, :3])
     if metadata is not None:
         metadata["sent_frame_size"] = f"{resized.shape[1]}x{resized.shape[0]}"
     ok, encoded = cv2.imencode(".jpg", resized)

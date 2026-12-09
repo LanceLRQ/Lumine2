@@ -100,11 +100,12 @@ class CaptureLatencyTests(unittest.TestCase):
             cropped.fill(0)
             np.testing.assert_array_equal(self.env._get_obs(), 9)
 
-    def test_uncropped_observation_copies_the_snapshot_once(self):
+    def test_uncropped_observation_returns_immutable_snapshot_without_extra_copy(self):
         self.env.crop_to_window = False
         frame = np.full((4, 6, 3), 9, dtype=np.uint8).view(CopyTrackedFrame)
         self.store_frame(frame)
+        frame.fill(0)
         observation = self.env._get_obs()
-        self.assertEqual(frame.copied_shapes, [(4, 6, 3), (4, 6, 3)])
-        observation.fill(0)
-        np.testing.assert_array_equal(self.env._get_obs(), 9)
+        self.assertIs(observation, self.env.frame_buffer)
+        self.assertEqual(frame.copied_shapes, [(4, 6, 3)])
+        np.testing.assert_array_equal(observation, 9)

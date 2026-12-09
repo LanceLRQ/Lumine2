@@ -282,6 +282,17 @@ Download the complete checkpoint first. Without `--model-path`, the installer us
 
 Select an existing CUDA Toolkit with `CUDA_HOME=/usr/local/cuda-13.3 bash install.sh`. An incompatible environment or dependency failure stops the installer immediately. Fix the issue and rerun; existing environments are not deleted.
 
+On a host with more than one NVIDIA GPU, select the inference GPU by UUID before the installer and before every start, so that the kernel checks and the server use the same card:
+
+```bash
+nvidia-smi --query-gpu=index,name,uuid,compute_cap,memory.total --format=csv
+export CUDA_VISIBLE_DEVICES=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # the inference GPU's UUID
+bash install.sh --model-path /path/to/model
+bash start.sh --idle-reset-secs 3600
+```
+
+Use the UUID, not an index: `nvidia-smi` lists GPUs in PCI bus order, while CUDA puts the fastest GPU first by default, so the same card can have two different numbers. The selected GPU becomes CUDA device 0 inside the server; the startup log and the `gpu` and `gpu_uuid` fields of `/health` name the card in use. Without a selection, the installer and the server use CUDA device 0.
+
 Bootstrap references: [uv installation](https://docs.astral.sh/uv/getting-started/installation/) and [NVIDIA CUDA installation](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/).
 
 </details>

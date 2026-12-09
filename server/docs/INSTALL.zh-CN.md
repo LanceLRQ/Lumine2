@@ -282,6 +282,17 @@ Windows Client 负责采集游戏画面和发送键鼠输入。可在 **设置 �
 
 若已有 CUDA Toolkit，可用 `CUDA_HOME=/usr/local/cuda-13.3 bash install.sh` 选择它。环境不符或依赖失败时脚本立即停止；修复后可以重新执行，不会删除已有环境。
 
+主机上有多张 NVIDIA 显卡时，请在运行安装脚本和每次启动前通过 UUID 选择推理显卡，使内核检查和 Server 使用同一张卡：
+
+```bash
+nvidia-smi --query-gpu=index,name,uuid,compute_cap,memory.total --format=csv
+export CUDA_VISIBLE_DEVICES=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # 推理显卡的 UUID
+bash install.sh --model-path /path/to/model
+bash start.sh --idle-reset-secs 3600
+```
+
+请使用 UUID 而不是编号：`nvidia-smi` 按 PCI 总线顺序列出显卡，而 CUDA 默认把最快的显卡排在最前，同一张卡因此可能有两个不同的编号。指定显卡在 Server 进程内映射为 CUDA 设备 0；启动日志以及 `/health` 的 `gpu` 和 `gpu_uuid` 字段会给出实际使用的显卡。未指定时，安装脚本和 Server 使用 CUDA 设备 0。
+
 引导工具参考 [uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)与 [NVIDIA CUDA 安装说明](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)。
 
 </details>

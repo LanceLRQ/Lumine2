@@ -238,15 +238,24 @@ class GeneralGameEnv(gym.Env):
             capture_failed=self._capture_failed, capture_closed=self.capture_closed.set,
             stop_event=self.stop_event)
 
-    def _store_frame(self, frame):
-        captured_monotonic, captured_at_unix = time.monotonic(), time.time()
+    def _store_frame(self, frame, *, captured_monotonic=None):
+        captured_monotonic = time.monotonic() if captured_monotonic is None else captured_monotonic
+        captured_at_unix = time.time()
         snapshot = frame.copy()
-        with self.frame_condition:
-            self.frame_buffer = snapshot
-            self.frame_num += 1
-            self.frame_captured_monotonic = captured_monotonic
-            self.frame_captured_at_unix = captured_at_unix
-            self.frame_condition.notify_all()
+        frame_condition = getattr(self, "frame_condition", None)
+        if frame_condition is not None:
+            with frame_condition:
+                self.frame_buffer = snapshot
+                self.frame_num += 1
+                self.frame_captured_monotonic = captured_monotonic
+                self.frame_captured_at_unix = captured_at_unix
+                frame_condition.notify_all()
+        else:
+            with self.frame_lock:
+                self.frame_buffer = snapshot
+                self.frame_num += 1
+                self.frame_captured_monotonic = captured_monotonic
+                self.frame_captured_at_unix = captured_at_unix
 
     def _capture_failed(self, error):
         self.capture_error = error
@@ -269,7 +278,9 @@ class GeneralGameEnv(gym.Env):
             if self.capture_closed.is_set():
                 raise RuntimeError("Screen capture closed")
             stale_age = None
-            with self.frame_condition:
+            frame_condition = getattr(self, "frame_condition", None)
+            lock = frame_condition if frame_condition is not None else self.frame_lock
+            with lock:
                 if (self.frame_buffer is not None and
                         (after_frame_id is None or self.frame_num > after_frame_id) and
                         (captured_after is None or
@@ -286,11 +297,11 @@ class GeneralGameEnv(gym.Env):
                     else:
                         frame, frame_id = self.frame_buffer, self.frame_num
                         break
-                if stale_age is None:
+                if stale_age is None and frame_condition is not None:
                     remaining = deadline - time.monotonic()
                     if remaining > 0:
                         # Recheck stop and capture status even when no frame arrives.
-                        self.frame_condition.wait(min(0.05, remaining))
+                        frame_condition.wait(min(0.05, remaining))
                         continue
             if stale_age is not None:
                 stale_reported = True
@@ -298,14 +309,15 @@ class GeneralGameEnv(gym.Env):
                     on_stale()
                 print(f"Screen capture frame is stale ({stale_age:.3f}s old); "
                       f"waiting up to {timeout:g}s for a fresh frame", flush=True)
-                if time.monotonic() < deadline:
-                    continue
-            raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
+            if frame_condition is None:
+                self._wait(0.01)
 
-        observation = self._crop_frame_to_window(frame)
-        if observation is frame:
-            observation = frame.copy()
-        return observation, {
+        # self.frame_buffer is replaced atomically with a new snapshot in
+        # _store_frame and never mutated in place; pass it directly without
+        # a redundant full-resolution copy before optional window cropping.
+        return self._crop_frame_to_window(frame), {
             "observation_captured_at_unix": captured_at_unix,
             "observation_frame_id": frame_id,
             "observation_age_ms": age * 1000,
@@ -507,6 +519,8 @@ class GeneralGameEnv(gym.Env):
 
     def _set_key(self, key, pressed):
         if key in MOUSE_BUTTON_MAPPING:
+            if pressed:
+                self._confine_pointer()
             result = inputs.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
         else:
             result = inputs.set_key(key.lower(), pressed)
@@ -565,8 +579,6 @@ class GeneralGameEnv(gym.Env):
             self._check_realtime_input()
             with self._input_lock:
                 self._check_action_available()
-                if key in MOUSE_BUTTON_MAPPING:
-                    self._confine_pointer()
                 self.active_keys.add(key)
                 self._set_key(key, True)
         x, y, wheel = mouse
