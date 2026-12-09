@@ -45,7 +45,7 @@
 
 | Component | OS | Python | Hardware & Runtime |
 |---|---|---|---|
-| **Server** (`server/`) | Linux `x86_64` (Ubuntu 22.04/24.04 or WSL2), or [Native Windows `x64`](server/docs/INSTALL.md#native-windows) (zero C++ build) | 3.13 | NVIDIA **RTX 50-series (SM120)**, **H100 (SM90)**, or **RTX 40-series (SM89)**; Linux/WSL2 needs CUDA **13.0 / 13.3** (not needed on native Windows); ≥16 GB VRAM (24 GB+ recommended). |
+| **Server** (`server/`) | Linux `x86_64` (Ubuntu 22.04/24.04 or WSL2), or [Native Windows `x64`](server/docs/INSTALL.md#native-windows) (zero C++ build) | 3.13 | NVIDIA **RTX 50-series (SM120)**, **H100 (SM90)**, or **RTX 40-series (SM89)**; optional opt-in support for **RTX 30-series (Ampere / SM86, e.g. RTX 3090 24 GB)** via [`SM86_OPT_PROFILE`](#rtx-3090-sm86); Linux/WSL2 needs CUDA **13.0 / 13.3** (not needed on native Windows); ≥16 GB VRAM (24 GB+ recommended). |
 | **Client** (`client/`) | Windows 10 / 11; Linux desktop ([experimental](client/docs/INSTALL.md#linux)) | 3.10+ | Running PC game + reachable Server (`localhost` via native Windows, WSL2 or Linux, or a remote Linux host). |
 
 **Real-Time Inference Speed & VRAM** (one new frame every 200 ms; routine actions must respond within **200 ms**):
@@ -55,6 +55,52 @@
 | **Local 1× RTX 5090 D v2 (24 GB)** | 156 ms | 4.79× | 14.1 GB | Game and model on one GPU, playing while inferring: **136 ms** avg per step, **99.6%** of actions respond within 200 ms |
 | **Remote 1× H100 (TP=1)** | 100 ms | 5.55× | 14.2 GB | Game on PC, model deployed remotely: **77–100 ms** per step (+~7 ms network), smooth real-time play |
 | **Remote 2× H100 (TP=2)** | 73 ms | 7.59× | 9.0 GB / GPU | Game on PC, model across 2 remote GPUs: **69–73 ms** per step, **100%** of actions respond within 200 ms |
+
+<a id="rtx-3090-sm86"></a>
+
+### RTX 30-Series (Ampere / SM86) Opt-In Optimizations & Benchmarks
+
+For Ampere GPUs without hardware FP8 Tensor Cores (such as a single **RTX 3090 24 GB**), this fork provides an opt-in optimization profile controlled by `SM86_OPT_PROFILE` (CLI: `--sm86-profile {off,bf16,int8_sq}`). It defaults to `off` and is **automatically ignored on RTX 50-series (SM120), RTX 40-series (SM89), H100 (SM90), and ROCm**, leaving the upstream 40/50/90-series path untouched.
+
+- **Two SM86 Precision Profiles:**
+  - `SM86_OPT_PROFILE=bf16`: 100% lossless original BF16 weights + pinned host-memory token embeddings (`PINNED_EMBED_OFFLOAD=1`, saves ~2 GB VRAM) + action-slice SSE streaming + perceptual vision feature cache + 96-token reasoning cap + 60-frame action window.
+  - `SM86_OPT_PROFILE=int8_sq`: SmoothQuant **W8A8 INT8 Tensor Core** inference for all 32 LLM backbone layers (128 merged projections with fused Triton row quantization, `torch._int_mm` prefill, deterministic non-atomic Split-K decode, and zero-overhead FP32 Gemma RMSNorm scale folding), while keeping the 27-layer ViT, spatial merger, `lm_head`, draft heads, action grammar, and MTP in **100% native BF16**.
+- **Lossless System & Client Optimizations:** True action-slice SSE streaming (`ACTION_SLICE_STREAMING`), SHA-256 + dual-check (mean & max-patch delta, max 4 consecutive reuses) perceptual UI vision caching (`VISION_CACHE_SIMILARITY_THRESHOLD`), safe reasoning token cap (`REASONING_MAX_TOKENS`, cleanly closing into `<|thought_end|><|action_start|>`), optional Ampere FlashAttention-2 Docker build (`INSTALL_FLASH_ATTN=1`) and optional `KV_CACHE_DTYPE=int8`, plus Windows client dynamic 720p/540p switching, zero-redundant-copy frame capture with `threading.Condition` wakeup, windowed cursor confinement, opt-in disk logging (off by default in the desktop UI), and a portable Windows console/HUD.
+
+**Single RTX 3090 (24 GB) Server Benchmarks** (Docker `lumine2-server:cu130`, `MAX_LEN=32768`, `STRICT_NO_POST_WARMUP_JIT=1`; Phase 3 `bf16` and `int8_sq` rows measured on 40 real recorded *Genshin Impact* 7.1 frames — 32 calibration + 8 held-out — with the official Chinese *Genshin Impact* system prompt; raw data in [rtx3090-phase3-int8sq.json](server/docs/benchmarks/rtx3090-phase3-int8sq.json)):
+
+| RTX 3090 Configuration | Steady VRAM | 540p Warm SSE TTFA / Total | 540p Perceptual Cache Hit | 720p Warm SSE TTFA / Total | 720p Perceptual Cache Hit | Thought Decode P50 | Post-Warmup JIT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Initial SW FP8 fallback *(non-streaming)* | ~11,900 MiB | — / 257.6 ms *(3.88 Hz)* | — | — / 331.4 ms *(3.02 Hz)* | — | — | 0 |
+| `SM86_OPT_PROFILE=bf16` | 19,467 MiB | 165.6 / 187.1 ms *(6.04 / 5.34 Hz)* | 150.9 / 172.0 ms *(Prefill −26.9 ms)* | 273.0 / 294.4 ms *(3.66 / 3.40 Hz)* | 216.8 / 238.1 ms *(Prefill −57.0 ms)* | 686.0–691.9 ms | 0 |
+| **`SM86_OPT_PROFILE=int8_sq`** | **13,169 MiB** *(−6.15 GiB)* | **127.2 / 141.3 ms** *(**7.86 / 7.08 Hz**, min 123.3 ms)* | **109.6 / 123.4 ms** *(**9.12 Hz**, Prefill −26.9 ms)* | **210.4 / 224.6 ms** *(**4.75 / 4.45 Hz**, min 196.9 ms)* | **160.7 / 174.7 ms** *(**6.22 Hz**, Prefill −56.1 ms)* | **357.9–458.8 ms** *(1.5×–1.9×)* | **0** |
+
+- **Quantization Fidelity (16 held-out 720p/540p real frames vs. 100% BF16):** Median full-vocabulary (248,320-dim) logit cosine similarity **`0.999712`** (range `0.99821–0.99995`), Top-1 token agreement **`93.8%` (15/16)**, and live-sampled 6-slice action agreement **`93.8%` (15/16)**.
+- **Live Playtest Status:** Earlier Phase 2 pure `bf16` + SSE + dynamic 540p/720p was verified in live *Genshin Impact* gameplay (835 action steps, median client TTFA `211.9 ms`). Phase 3 `int8_sq` has been verified on real recorded *Genshin Impact* 7.1 frames and the full CUDA server test suite (**282 passed, 0 failed**), while **live in-game *Genshin Impact* playtesting for `int8_sq` is still pending**.
+
+<details>
+<summary>RTX 3090 Docker quick start (BF16 / SmoothQuant W8A8 calibration & launch)</summary>
+
+```bash
+# Option 1: 100% lossless BF16 preset on RTX 3090
+SM86_OPT_PROFILE=bf16 docker compose up -d
+
+# Option 2: Calibrate SmoothQuant W8A8 scales once (32 real gameplay frames -> 3.1 MiB)
+docker compose run --rm --no-deps \
+  -v "$PWD/client/execution_data:/frames:ro" \
+  lumine2-server python -m sash.calibrate_smoothquant \
+  --model-path /app/models/Lumine2 \
+  --execution-jsonl /frames/run.jsonl \
+  --output /app/cache/smoothquant_scales.pt \
+  --alpha 0.5 --max-frames 32
+
+# Start with SmoothQuant W8A8 (auto-discovers /app/cache/smoothquant_scales.pt)
+SM86_OPT_PROFILE=int8_sq docker compose up -d
+```
+
+Explicit individual environment variables always override profile defaults (for example, `SM86_OPT_PROFILE=int8_sq ACTION_WINDOW_FRAMES=120 docker compose up -d`). See the full [RTX 3090 (SM86) engineering & benchmark guide](server/docs/RTX3090-BF16.zh-CN.md) for details.
+
+</details>
 
 <a id="quick-start"></a>
 
@@ -302,6 +348,7 @@ The vocabulary has 85 keys:
 | [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, keys, modes and adding new game prompts |
 | [05 · Architecture & implementation](server/docs/ARCHITECTURE.md) | SASH diagrams, cache reuse and the inference engine |
 | [06 · API reference](server/docs/API.md) | Request formats, response examples and custom client integration |
+| [07 · RTX 3090 (SM86) guide & benchmarks](server/docs/RTX3090-BF16.zh-CN.md) | Opt-in SM86 BF16 / SmoothQuant W8A8 setup, calibration and real RTX 3090 benchmarks (zh-CN) |
 
 <details>
 <summary>Directory structure</summary>

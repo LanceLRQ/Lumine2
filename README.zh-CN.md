@@ -45,7 +45,7 @@
 
 | 组件 | 操作系统 | Python | 硬件与运行环境 |
 |---|---|---|---|
-| **服务端**（`server/`） | Linux `x86_64`（Ubuntu 22.04/24.04 或 WSL2），或[原生 Windows `x64`](server/docs/INSTALL.zh-CN.md#native-windows)（免编译） | 3.13 | NVIDIA **RTX 50 系（SM120）**、**H100（SM90）**或 **RTX 40 系（SM89）**；Linux/WSL2 需 CUDA **13.0 / 13.3**（原生 Windows 无需安装）；建议显存 ≥ 16 GB（推荐 24 GB 及以上）。 |
+| **服务端**（`server/`） | Linux `x86_64`（Ubuntu 22.04/24.04 或 WSL2），或[原生 Windows `x64`](server/docs/INSTALL.zh-CN.md#native-windows)（免编译） | 3.13 | NVIDIA **RTX 50 系（SM120）**、**H100（SM90）**或 **RTX 40 系（SM89）**；可选支持 **RTX 30 系（Ampere / SM86，如 RTX 3090 24 GB）**专属优化预设（见 [`SM86_OPT_PROFILE`](#rtx-3090-sm86)）；Linux/WSL2 需 CUDA **13.0 / 13.3**（原生 Windows 无需安装）；建议显存 ≥ 16 GB（推荐 24 GB 及以上）。 |
 | **客户端**（`client/`） | Windows 10 / 11；Linux 桌面（[实验性](client/docs/INSTALL.zh-CN.md#linux)） | 3.10+ | 已运行的 PC 游戏 + 可访问的推理服务（本机原生 Windows、WSL2 或 Linux，或远端 Linux 服务器）。 |
 
 **实时推理速度与显存占用**（每 200 ms 输入一帧新画面，常规动作需在 **200 ms** 内返回）：
@@ -55,6 +55,52 @@
 | **本地单卡 RTX 5090 D v2 (24 GB)** | 156 ms | 4.79× | 14.1 GB | 单卡同时部署游戏和模型，一边玩一边推理：平均 **136 ms**/步，**99.6%** 的操作在 200 ms 内响应 |
 | **远端单卡 H100 (TP=1)** | 100 ms | 5.55× | 14.2 GB | 本地玩游戏、远端部署模型推理：单步 **77–100 ms**（另加约 7 ms 网络延迟），全程流畅实时 |
 | **远端双卡 H100 (TP=2)** | 73 ms | 7.59× | 9.0 GB / 卡 | 本地玩游戏、远端双卡并行推理：单步 **69–73 ms**，**100%** 的操作在 200 ms 内响应 |
+
+<a id="rtx-3090-sm86"></a>
+
+### RTX 30 系（Ampere / SM86）专属优化与实测
+
+针对不含硬件 FP8 Tensor Core 的 Ampere 显卡（如单张 **RTX 3090 24 GB**），本分支提供了显式开关 `SM86_OPT_PROFILE`（命令行：`--sm86-profile {off,bf16,int8_sq}`）。该开关默认 `off`，且在 **RTX 50 系（SM120）、RTX 40 系（SM89）、H100（SM90）与 ROCm** 上自动忽略，完全不干扰原版 40/50/90 系支持路径。
+
+- **两档 SM86 推理预设：**
+  - `SM86_OPT_PROFILE=bf16`：100% 无损原始 BF16 权重 + 锁页主存词嵌入（`PINNED_EMBED_OFFLOAD=1`，省约 2 GB 显存）+ 动作切片 SSE 流式推送 + 感知视觉缓存 + 96 token 安全思考封顶 + 60 帧动作窗口。
+  - `SM86_OPT_PROFILE=int8_sq`：在 32 层 LLM 主干（128 个合并投影）上启用 **SmoothQuant W8A8 INT8 Tensor Core** 推理（融合 Triton 逐行量化、`torch._int_mm` Prefill、确定性非原子 Split-K Decode 及 FP32 Gemma RMSNorm 零开销缩放折叠），同时 27 层 ViT、空间合并器、`lm_head`、草稿头、动作语法与 MTP 保持 **100% 原生 BF16**。
+- **系统级与客户端无损优化：** 真·动作切片 SSE 流式推送（`ACTION_SLICE_STREAMING`）、SHA-256 + 均值/最大块差双重校验的微动 UI 感知视觉缓存（`VISION_CACHE_SIMILARITY_THRESHOLD`，最多连续复用 4 次）、安全思考长度封顶（`REASONING_MAX_TOKENS`，达上限自动补齐 `<|thought_end|><|action_start|>` 续写动作）、可选 Ampere FlashAttention-2 Docker 构建开关（`INSTALL_FLASH_ATTN=1`）与可选 `KV_CACHE_DTYPE=int8`；客户端新增动态 720p/540p 切换、抓帧零冗余拷贝 + `threading.Condition` 唤醒、窗口化鼠标区域限制（防超宽屏越界失焦）、默认关闭的可选磁盘日志（减少 SSD 写入）以及 Windows 免安装便携桌面控制台与穿透置顶 HUD。
+
+**单卡 RTX 3090（24 GB）实机性能实测**（Docker `lumine2-server:cu130`，`MAX_LEN=32768`，`STRICT_NO_POST_WARMUP_JIT=1`；第三期 `bf16` 与 `int8_sq` 行基于真实《原神》7.1 录播 40 帧——32 帧校准 + 8 帧留出评测——搭配《原神》官方中文系统提示词在实机测得，原始记录见 [rtx3090-phase3-int8sq.json](server/docs/benchmarks/rtx3090-phase3-int8sq.json)）：
+
+| RTX 3090 配置方案 | 稳态显存 | 540p 暖态 SSE TTFA / 总耗时 | 540p 感知缓存命中 | 720p 暖态 SSE TTFA / 总耗时 | 720p 感知缓存命中 | 思考轮 Decode P50 | 预热后 JIT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 初期软件 FP8 回退 *(非流式)* | ~11,900 MiB | — / 257.6 ms *(3.88 Hz)* | — | — / 331.4 ms *(3.02 Hz)* | — | — | 0 |
+| `SM86_OPT_PROFILE=bf16` | 19,467 MiB | 165.6 / 187.1 ms *(6.04 / 5.34 Hz)* | 150.9 / 172.0 ms *(Prefill −26.9 ms)* | 273.0 / 294.4 ms *(3.66 / 3.40 Hz)* | 216.8 / 238.1 ms *(Prefill −57.0 ms)* | 686.0–691.9 ms | 0 |
+| **`SM86_OPT_PROFILE=int8_sq`** | **13,169 MiB** *(−6.15 GiB)* | **127.2 / 141.3 ms** *(**7.86 / 7.08 Hz**，最低 123.3 ms)* | **109.6 / 123.4 ms** *(**9.12 Hz**，Prefill −26.9 ms)* | **210.4 / 224.6 ms** *(**4.75 / 4.45 Hz**，最低 196.9 ms)* | **160.7 / 174.7 ms** *(**6.22 Hz**，Prefill −56.1 ms)* | **357.9–458.8 ms** *(提速 1.5×–1.9×)* | **0** |
+
+- **量化精度保真（16 帧留出 720p/540p 真实画面 vs 100% 原始 BF16）：** 全词表（248,320 维）logit 余弦相似度中位数 **`0.999712`**（区间 `0.99821–0.99995`），Top-1 词一致率 **`93.8%`（15/16）**，动态采样下完整 6 切片动作一致率 **`93.8%`（15/16）**。
+- **游戏实机验证状态说明：** 第二期纯 `bf16` + SSE + 动态 540p/720p 已在《原神》中完成联机试跑（835 个动作步，客户端首动作 TTFA 中位数 `211.9 ms`）；第三期 `int8_sq` 已通过真实《原神》7.1 录播帧离线压测及服务端全套 CUDA 单测（**282 passed, 0 failed**），**目前尚未接入《原神》实时游戏进行端到端实战测试**。
+
+<details>
+<summary>RTX 3090 Docker 快速启动（BF16 / SmoothQuant W8A8 校准与启动）</summary>
+
+```bash
+# 方案一：RTX 3090 100% 无损原生 BF16 预设
+SM86_OPT_PROFILE=bf16 docker compose up -d
+
+# 方案二：一次性 SmoothQuant W8A8 离线校准（32 帧真实游戏画面 -> 生成 3.1 MiB 缩放表）
+docker compose run --rm --no-deps \
+  -v "$PWD/client/execution_data:/frames:ro" \
+  lumine2-server python -m sash.calibrate_smoothquant \
+  --model-path /app/models/Lumine2 \
+  --execution-jsonl /frames/run.jsonl \
+  --output /app/cache/smoothquant_scales.pt \
+  --alpha 0.5 --max-frames 32
+
+# 启动 SmoothQuant W8A8 预设（自动发现 /app/cache/smoothquant_scales.pt）
+SM86_OPT_PROFILE=int8_sq docker compose up -d
+```
+
+显式设置的单项环境变量始终优先于预设默认值（例如 `SM86_OPT_PROFILE=int8_sq ACTION_WINDOW_FRAMES=120 docker compose up -d`）。完整原理、校准参数、逐项对比与复现步骤见 [RTX 3090（SM86）优化与验证记录](server/docs/RTX3090-BF16.zh-CN.md)。
+
+</details>
 
 <a id="quick-start"></a>
 
@@ -302,6 +348,7 @@ Lumine 2 在 Qwen3.5 词表上新增了 5 个特殊 token。图像和对话轮�
 | [04 · 客户端配置](client/docs/CONFIGURATION.zh-CN.md) | 任务指令、按键、模式与新增游戏提示词 |
 | [05 · 架构与实现](server/docs/ARCHITECTURE.zh-CN.md) | SASH 结构图、缓存复用与推理引擎细节 |
 | [06 · API 接口](server/docs/API.zh-CN.md) | 请求格式、响应示例与自定义客户端接入 |
+| [07 · RTX 3090 (SM86) 优化与实测](server/docs/RTX3090-BF16.zh-CN.md) | RTX 30 系专属 BF16 / SmoothQuant W8A8 预设、校准方法与实机压测记录 |
 
 <details>
 <summary>目录结构</summary>
