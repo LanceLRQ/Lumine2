@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import socket
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .controller import Conflict, elevate, visible_processes
 
@@ -134,7 +134,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     or self.headers.get("Sec-Fetch-Site") == "cross-site"):
                 self.reply(403, {"error": "请从控制台页面发起操作"})
                 return False
-        if self.local or self.path in ("/", "/api/access"):
+        parsed = urlsplit(self.path)
+        if self.local or parsed.path in ("/", "/api/access"):
             return True
         cookie = SimpleCookie(self.headers.get("Cookie", "")).get("lumine_console")
         if console.lan_enabled and cookie and secrets.compare_digest(cookie.value.encode(), console.token.encode()):
@@ -173,18 +174,30 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         try:
             if not self.allowed():
                 return
-            if self.path == "/":
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path == "/":
                 self.reply(200, PAGE.read_bytes(), "text/html; charset=utf-8")
-            elif self.path == "/api/state":
+            elif path == "/api/state":
                 self.reply(200, self.state())
-            elif self.path == "/api/events":
+            elif path == "/api/events":
                 self.events()
-            elif self.path == "/api/processes":
+            elif path == "/api/processes":
                 self.reply(200, {"processes": visible_processes()})
+            elif path == "/api/prompt":
+                query = parse_qs(parsed.query)
+                game = query.get("game", [""])[0]
+                mode = query.get("mode", ["instant"])[0]
+                instruction = query.get("instruction", [""])[0]
+                self.reply(200, self.server.console.app.prompt_preview(game, mode=mode, instruction=instruction))
             else:
                 self.reply(404, {"error": "未知路径"})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
+        except FileNotFoundError as exc:
+            self.reply(404, {"error": str(exc)})
+        except ValueError as exc:
+            self.reply(400, {"error": str(exc)})
         except (OSError, RuntimeError, ImportError) as exc:
             self.reply(502, {"error": str(exc)})
 

@@ -206,6 +206,24 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.request("/api/server/reset", {"server_url": "http://localhost:1234"})[0], 200)
             probe.assert_called_with("reset", "http://localhost:1234")
 
+    def test_prompt_preview_route(self):
+        status, data = self.request("/api/prompt?game=genshin_impact_cn&mode=instant&instruction=Explore")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["game"], "genshin_impact_cn")
+        self.assertEqual(data["mode"], "instant")
+        self.assertEqual(data["language"], "zh")
+        self.assertIn("Explore", data["content"])
+        self.assertGreater(data["char_count"], 100)
+
+        status_r, data_r = self.request("/api/prompt?game=genshin_impact_en&mode=reasoning")
+        self.assertEqual(status_r, 200)
+        self.assertEqual(data_r["language"], "en")
+        self.assertTrue(data_r["mode_file"].endswith("reasoning.en.txt"))
+
+        self.assertEqual(self.request("/api/prompt?game=genshin_impact_cn&mode=invalid")[0], 400)
+        self.assertEqual(self.request("/api/prompt?game=../secret&mode=instant")[0], 400)
+        self.assertEqual(self.request("/api/prompt?game=missing_game&mode=instant")[0], 404)
+
 
 class RequestBoundaryTests(unittest.TestCase):
     """Exercise handler authorization as a remote peer without exposing a network port."""

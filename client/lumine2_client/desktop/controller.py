@@ -197,6 +197,31 @@ class DesktopController:
                     "logs": list(self.logs), "games": self.games, "game_defaults": self.game_defaults,
                     "is_elevated": self.privileged, "platform": sys.platform}
 
+    def prompt_preview(self, game, mode="instant", instruction=""):
+        if mode not in ("instant", "reasoning"):
+            raise ValueError("模式需为 instant 或 reasoning")
+        if not isinstance(game, str) or not game or "/" in game or "\\" in game or ".." in game:
+            raise ValueError("无效的游戏提示词名称")
+        game_path = PROMPT_ROOT / "games" / f"{game}.txt"
+        if not game_path.is_file():
+            raise FileNotFoundError(f"未找到游戏提示词文件：{game_path.name}")
+        game_body = game_path.read_text(encoding="utf-8-sig").rstrip()
+        lang_suffix = ".en" if game.endswith(("_en", "-en")) else ""
+        mode_path = PROMPT_ROOT / "modes" / f"{mode}{lang_suffix}.txt"
+        mode_body = mode_path.read_text(encoding="utf-8-sig").strip() if mode_path.is_file() else ""
+        combined = f"{game_body}\n\n{mode_body}" if mode_body else game_body
+        if isinstance(instruction, str) and instruction.strip():
+            combined = combined.replace("<instruction>", instruction.strip())
+        return {
+            "game": game,
+            "mode": mode,
+            "language": "en" if lang_suffix else "zh",
+            "game_file": str(game_path),
+            "mode_file": str(mode_path) if mode_path.is_file() else "",
+            "content": combined,
+            "char_count": len(combined),
+        }
+
     def start(self, options):
         with self.condition:
             if self.session is not None or self.resetting:
