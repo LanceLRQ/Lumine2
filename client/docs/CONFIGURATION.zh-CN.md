@@ -66,7 +66,7 @@
   </tbody>
 </table>
 
-设置 `POINTER_CONFINE=0` 可关闭将鼠标指针限制在所选游戏窗口内的保护（Windows 与 Linux 均支持）。
+设置 `POINTER_CONFINE=0` 可关闭在注入输入期间将鼠标指针尽力限制在所选游戏窗口内的保护（Windows 与 Linux 均支持）。
 
 采样参数（temperature、top-p）由服务端配置。服务需要提供所选推理地址及对应的 `/health`、`/reset`，并在 `/health` 中返回上下文与思考配置。[Lumine API](../../server/docs/API.zh-CN.md)
 

@@ -398,7 +398,6 @@ class GeneralGameEnv(gym.Env):
                         raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
                     # Restore even a partly pressed slice before its caller
                     # resumes. Recheck each press in case focus is lost again.
-                    self._confine_pointer()
                     for key in held_keys:
                         self._check_stop()
                         if (not desktop.window_exists(self.game_hwnd) or
@@ -477,6 +476,8 @@ class GeneralGameEnv(gym.Env):
 
     def _set_key(self, key, pressed):
         if key in MOUSE_BUTTON_MAPPING:
+            if pressed:
+                self._confine_pointer()
             result = inputs.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
         else:
             result = inputs.set_key(key.lower(), pressed)

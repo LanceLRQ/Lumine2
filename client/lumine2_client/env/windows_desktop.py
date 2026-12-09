@@ -12,12 +12,21 @@ CAPTURE_BEFORE_COUNTDOWN = False
 # on 240-360 Hz displays.
 MIN_CAPTURE_INTERVAL = 0.008
 
+_MONITOR_DEFAULTTONEAREST = 2
 _SM_XVIRTUALSCREEN = 76
 _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
-_CLIP_SETTLE_SECONDS = 0.0015
 _user32_pointer_api = None
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 
 def _pointer_user32():
@@ -27,9 +36,13 @@ def _pointer_user32():
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         for name, restype, argtypes in (
             ("IsWindow", wintypes.BOOL, [wintypes.HWND]),
+            ("IsWindowVisible", wintypes.BOOL, [wintypes.HWND]),
             ("IsIconic", wintypes.BOOL, [wintypes.HWND]),
+            ("GetForegroundWindow", wintypes.HWND, []),
             ("GetClientRect", wintypes.BOOL, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]),
             ("ClientToScreen", wintypes.BOOL, [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]),
+            ("MonitorFromWindow", wintypes.HMONITOR, [wintypes.HWND, wintypes.DWORD]),
+            ("GetMonitorInfoW", wintypes.BOOL, [wintypes.HMONITOR, ctypes.POINTER(_MonitorInfo)]),
             ("GetCursorPos", wintypes.BOOL, [ctypes.POINTER(wintypes.POINT)]),
             ("SetCursorPos", wintypes.BOOL, [ctypes.c_int, ctypes.c_int]),
             ("GetClipCursor", wintypes.BOOL, [ctypes.POINTER(wintypes.RECT)]),
@@ -43,30 +56,67 @@ def _pointer_user32():
     return _user32_pointer_api
 
 
-def _client_safe_rect(user32, hwnd):
-    """Return exclusive (left, top, right, bottom) screen bounds inside the game's client area."""
+def _rect_tuple(rect):
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _intersect_bounds(a, b):
+    left = max(a[0], b[0])
+    top = max(a[1], b[1])
+    right = min(a[2], b[2])
+    bottom = min(a[3], b[3])
+    if left >= right or top >= bottom:
+        return None
+    return left, top, right, bottom
+
+
+def _rect_within(rect, bounds):
+    return (rect.left >= bounds[0] and rect.top >= bounds[1]
+            and rect.right <= bounds[2] and rect.bottom <= bounds[3])
+
+
+def _rect_equals(rect, bounds):
+    return _rect_tuple(rect) == bounds
+
+
+def _inset_bounds(bounds):
+    left, top, right, bottom = bounds
+    margin = min(8, max(1, min(right - left, bottom - top) // 4))
+    inner = (left + margin, top + margin, right - margin, bottom - margin)
+    if inner[0] >= inner[2] or inner[1] >= inner[3]:
+        return bounds
+    return inner
+
+
+def _client_rect(user32, hwnd):
+    """Return visible screen-space (left, top, right, bottom) bounds of the game's client area."""
     if os.environ.get("POINTER_CONFINE") == "0" or not hwnd:
         return None
-    if not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+    if (not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd)
+            or user32.IsIconic(hwnd)):
         return None
     client = wintypes.RECT()
     if not user32.GetClientRect(hwnd, ctypes.byref(client)):
         return None
-    width = client.right - client.left
-    height = client.bottom - client.top
-    if width <= 0 or height <= 0:
+    if client.right <= client.left or client.bottom <= client.top:
         return None
-    origin = wintypes.POINT(0, 0)
-    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+    top_left = wintypes.POINT(client.left, client.top)
+    bottom_right = wintypes.POINT(client.right, client.bottom)
+    if (not user32.ClientToScreen(hwnd, ctypes.byref(top_left))
+            or not user32.ClientToScreen(hwnd, ctypes.byref(bottom_right))):
         return None
-    margin = min(8, max(1, min(width, height) // 4))
-    left = origin.x + margin
-    top = origin.y + margin
-    right = origin.x + width - margin
-    bottom = origin.y + height - margin
-    if left >= right or top >= bottom:
-        return origin.x, origin.y, origin.x + width, origin.y + height
-    return left, top, right, bottom
+    bounds = (top_left.x, top_left.y, bottom_right.x, bottom_right.y)
+    if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+        return None
+    monitor = user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+    if monitor:
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            bounds = _intersect_bounds(bounds, _rect_tuple(info.rcMonitor))
+            if bounds is None:
+                return None
+    return bounds
 
 
 def _clamp_cursor_to_bounds(user32, bounds, *, center=False):
@@ -93,28 +143,25 @@ def _is_full_virtual_screen(user32, rect):
             and rect.right >= vx + vw and rect.bottom >= vy + vh)
 
 
-def _rect_equals(rect, bounds):
-    return (rect.left, rect.top, rect.right, rect.bottom) == bounds
-
-
 def confine_pointer(hwnd, *, center=False):
-    """Keep the Windows cursor inside the game window's client area.
+    """Keep the Windows cursor inside the game window's visible client area.
 
-    Uses client coordinates (excluding title bar and borders) so windowed games
-    on larger or multi-monitor setups do not lose focus from injected clicks
-    outside the window. Set POINTER_CONFINE=0 to disable.
+    Best-effort protection using client coordinates (excluding title bar and
+    borders) so windowed games on larger or multi-monitor setups are less
+    likely to lose focus from injected clicks outside the window.
+    Set POINTER_CONFINE=0 to disable.
     """
     if os.environ.get("POINTER_CONFINE") == "0" or not hwnd:
         return False
     user32 = _pointer_user32()
-    bounds = _client_safe_rect(user32, hwnd)
-    if bounds is None:
+    client_bounds = _client_rect(user32, hwnd)
+    if client_bounds is None:
         return False
-    return _clamp_cursor_to_bounds(user32, bounds, center=center)
+    return _clamp_cursor_to_bounds(user32, _inset_bounds(client_bounds), center=center)
 
 
 def center_pointer(hwnd):
-    """Place the cursor at the center of the game's client area before the first action."""
+    """Place the cursor at the center of the game's visible client area before the first action."""
     return confine_pointer(hwnd, center=True)
 
 
@@ -122,52 +169,58 @@ def center_pointer(hwnd):
 def pointer_confinement(hwnd):
     """Temporarily apply Win32 ClipCursor to the game's client area during injected movement.
 
-    Restores any existing clip immediately afterwards (or releases ClipCursor(NULL)
-    when unclipped) so the physical user can still move the mouse freely out of
-    the window at any time. Leaves tighter or game-updated clips untouched.
+    Best-effort protection: Win32 SendInput is queued through the system input
+    stream, so this narrows the confinement window during relative movement
+    without holding a persistent global cursor lock. Restores any pre-existing
+    clip (or releases ClipCursor(NULL) when unclipped) immediately afterwards,
+    and leaves tighter, disjoint, or game-updated clips untouched.
     """
     if os.environ.get("POINTER_CONFINE") == "0" or not hwnd:
         yield
         return
     user32 = _pointer_user32()
-    bounds = _client_safe_rect(user32, hwnd)
-    if bounds is None:
+    client_bounds = _client_rect(user32, hwnd)
+    if client_bounds is None:
         yield
         return
-    _clamp_cursor_to_bounds(user32, bounds, center=False)
-    left, top, right_excl, bottom_excl = bounds
-    before = wintypes.POINT()
-    have_before = bool(user32.GetCursorPos(ctypes.byref(before)))
     old_clip = wintypes.RECT()
-    have_old = bool(user32.GetClipCursor(ctypes.byref(old_clip)))
-    if (have_old and old_clip.left >= left and old_clip.top >= top
-            and old_clip.right <= right_excl and old_clip.bottom <= bottom_excl):
-        # The game itself already clipped the cursor inside our safe client bounds.
+    if not user32.GetClipCursor(ctypes.byref(old_clip)):
         yield
         return
-    release_to_null = (not have_old) or _is_full_virtual_screen(user32, old_clip)
-    safe_rect = wintypes.RECT(left, top, right_excl, bottom_excl)
-    clipped = bool(user32.ClipCursor(ctypes.byref(safe_rect)))
+    if _rect_within(old_clip, client_bounds):
+        # The game itself already clips the cursor inside its visible client area.
+        yield
+        return
+    target_bounds = _intersect_bounds(_rect_tuple(old_clip), _inset_bounds(client_bounds))
+    if target_bounds is None or _rect_equals(old_clip, target_bounds):
+        yield
+        return
+    _clamp_cursor_to_bounds(user32, target_bounds, center=False)
+    release_to_null = _is_full_virtual_screen(user32, old_clip)
+    target_rect = wintypes.RECT(*target_bounds)
+    if not user32.ClipCursor(ctypes.byref(target_rect)):
+        yield
+        return
+    applied_clip = wintypes.RECT()
+    if not user32.GetClipCursor(ctypes.byref(applied_clip)):
+        if release_to_null or user32.GetForegroundWindow() != hwnd:
+            user32.ClipCursor(None)
+        else:
+            user32.ClipCursor(ctypes.byref(old_clip))
+        yield
+        return
+    applied_bounds = _rect_tuple(applied_clip)
     try:
         yield
     finally:
-        if clipped:
-            # Allow the Raw Input Thread a brief settle window when WH_MOUSE_LL
-            # delays SendInput delivery, without adding latency when GetCursorPos
-            # has already moved.
-            if have_before and _CLIP_SETTLE_SECONDS > 0:
-                after = wintypes.POINT()
-                if (user32.GetCursorPos(ctypes.byref(after))
-                        and after.x == before.x and after.y == before.y):
-                    time.sleep(_CLIP_SETTLE_SECONDS)
-            _clamp_cursor_to_bounds(user32, bounds, center=False)
-            current_clip = wintypes.RECT()
-            have_current = bool(user32.GetClipCursor(ctypes.byref(current_clip)))
-            if not have_current or _rect_equals(current_clip, bounds):
-                if release_to_null:
-                    user32.ClipCursor(None)
-                else:
-                    user32.ClipCursor(ctypes.byref(old_clip))
+        _clamp_cursor_to_bounds(user32, applied_bounds, center=False)
+        current_clip = wintypes.RECT()
+        if (user32.GetClipCursor(ctypes.byref(current_clip))
+                and _rect_equals(current_clip, applied_bounds)):
+            if release_to_null or user32.GetForegroundWindow() != hwnd:
+                user32.ClipCursor(None)
+            else:
+                user32.ClipCursor(ctypes.byref(old_clip))
 
 
 def open_input():
