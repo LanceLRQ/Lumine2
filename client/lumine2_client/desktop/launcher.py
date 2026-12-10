@@ -66,7 +66,9 @@ def main(argv=None):
     if not args.no_browser:
         threading.Thread(target=open_browser, args=(url,), name="console-browser", daemon=True).start()
     try:
-        console.finished.wait()
+        # Poll with a short timeout so Windows delivers Ctrl+C (SIGINT) to Python.
+        while not console.finished.wait(0.2):
+            pass
     except KeyboardInterrupt:
         pass
     finally:

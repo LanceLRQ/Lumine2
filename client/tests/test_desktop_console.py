@@ -349,6 +349,41 @@ class WindowsIntegrationTests(unittest.TestCase):
             self.assertIsNone(launcher.open_browser("http://127.0.0.1:8787/"))
             self.assertIsNone(start_hud(None, None))
 
+    def test_launcher_polls_with_timeout_and_closes_on_ctrl_c(self):
+        from lumine2_client.desktop import launcher
+
+        wait_timeouts = []
+
+        class FakeEvent:
+            def wait(self, timeout=None):
+                wait_timeouts.append(timeout)
+                if len(wait_timeouts) == 1:
+                    return False
+                raise KeyboardInterrupt
+
+        fake_console = SimpleNamespace(
+            host="127.0.0.1",
+            port=8787,
+            lan_enabled=False,
+            finished=FakeEvent(),
+            start=Mock(),
+            close=Mock(),
+        )
+        fake_hud = SimpleNamespace(join=Mock())
+
+        with patch.object(launcher, "DesktopController", return_value=Mock()), \
+             patch.object(launcher, "ConsoleServer", return_value=fake_console), \
+             patch.object(launcher, "start_hud", return_value=fake_hud):
+            launcher.main(["--no-browser", "--port", "0"])
+
+        self.assertEqual(len(wait_timeouts), 2)
+        for timeout in wait_timeouts:
+            self.assertIsNotNone(timeout)
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 0.5)
+        fake_console.close.assert_called_once_with()
+        fake_hud.join.assert_called_once_with(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
