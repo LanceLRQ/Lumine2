@@ -1,0 +1,31 @@
+# Thin preview overlay to run Lumine-Kev zero-decode server on top of the
+# unchanged SASH 3090 image/runtime.
+#
+# Usage:
+#   SM86_OPT_PROFILE=int8_sq docker compose -f docker-compose.yml -f docker-compose.kev.yml up -d
+services:
+  lumine2-server:
+    volumes:
+      - ${KEV_REPO_DIR:-/mnt/data/apps/lumine-kev/repo}:/app/kev-repo:ro
+      - ${KEV_CKPT_DIR:-/mnt/data/apps/lumine-kev/checkpoints/colab-full-a100-20261210-064052}:/app/kev-ckpt:ro
+    environment:
+      - PYTHONPATH=/app/server:/app/kev-repo/packages
+      - KEV_CKPT_DIR=/app/kev-ckpt
+      - KEV_ENABLED=${KEV_ENABLED:-1}
+      - KEV_ASYNC_EVICT=${KEV_ASYNC_EVICT:-1}
+      - KEV_SHARE_MTP_WEIGHTS=${KEV_SHARE_MTP_WEIGHTS:-1}
+      - KEV_WINDOW_FRAMES=${KEV_WINDOW_FRAMES:-0}
+      # Default off for dynamic gameplay frames; set 1 to opt into perceptual vision cache.
+      - VISION_FEATURE_CACHE=${VISION_FEATURE_CACHE:-0}
+    command:
+      [
+        "python",
+        "-m",
+        "lumine_kev_sash.host_server",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--idle-reset-secs",
+        "3600",
+      ]
