@@ -112,6 +112,11 @@ class KVCacheBackend:
         """Warm split-KV prefill / combine Triton specializations."""
         return None
 
+    def describe_attn(self, attention_backend: str) -> tuple[str, str]:
+        """Return ``(prefill_attn_label, decode_attn_label)`` for dispatch reporting."""
+        label = f"{attention_backend} ({self.kind})"
+        return label, label
+
 
 class SM90ContigFP8VTBackend(KVCacheBackend):
     """Hopper SM90 contiguous head-major K_HM + transposed V_T FP8 KV backend."""
@@ -120,6 +125,9 @@ class SM90ContigFP8VTBackend(KVCacheBackend):
     kv_dtype_name = "fp8"
     is_sm90_contig_fp8 = True
     uses_sm120_prefill = False
+
+    def describe_attn(self, attention_backend: str) -> tuple[str, str]:
+        return "sm90_prefill_attn_fp8_wgmma", f"sm90_decode_attn_fp8 (nsplit={self.nsplit})"
 
     def alloc(self, max_seq_len: int, device) -> list[torch.Tensor]:
         self.max_seq_len = max_seq_len
@@ -226,6 +234,15 @@ class PagedFP8Backend(KVCacheBackend):
             and (head_dim & (head_dim - 1)) == 0
         )
         self.triton_prefill_use_fp8_dot = arch.supports_fp8_mm
+
+    def describe_attn(self, attention_backend: str) -> tuple[str, str]:
+        if self.uses_sm120_prefill:
+            prefill = "sm120_fmha_fp8_paged_prefill"
+        elif self.uses_triton_fp8_prefill:
+            prefill = "triton_fp8_paged_prefill (GQA-packed)"
+        else:
+            prefill = f"{attention_backend} (BF16 gather fallback)"
+        return prefill, f"fused_decode_attn_fp8_paged (nsplit={self.nsplit})"
 
     def init_executor_state(self, ex, max_seq_len: int, device) -> None:
         from sash.kernels import paged_kv as _pkv

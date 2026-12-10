@@ -614,6 +614,18 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">使用 FP8 ViT 模块；SM90 默认启用。 <em>（高级）</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM89_<wbr>FP16_<wbr>ACCUM</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">在 Ada SM89 上按需启用分段 FP8→FP16 累加 Triton GEMM（每 K=64 提升至 FP32），用于预填充与 ViT；会将主干与 ViT 权重量化上限收紧至 28.0（解码路径同样读取这些权重，因此也会影响解码精度）。仅建议在消费级 GeForce RTX 40 系配合 Triton 3.7.x 时设为 1（预填充 GEMM 提速约 1.4–1.7×）；在 L4 或 Triton 3.8+ 下请保持默认 0，使用原生 CUTLASS rowwise BF16 fast-accum 路径。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM89_<wbr>ROWWISE_<wbr>FAST_<wbr>ACCUM</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">在 Ada SM89 上（当 SM89_<wbr>FP16_<wbr>ACCUM=0 时）默认使用 PyTorch 原生 rowwise BF16 FP8 _<wbr>scaled_<wbr>mm（use_<wbr>fast_<wbr>accum=True，CUTLASS 2.x）；设为 0 可回退至 tensor-wise FP32 + 后处理路径。 <em>（高级）</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">GDN_<wbr>PREFILL_<wbr>GVA</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>

@@ -181,6 +181,11 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;">Read from <code>config.json</code>; if absent, switch to the game manually</td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--window-id</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Handle of the open game window to focus and control: an HWND on Windows, an X11 window id on Linux, decimal or <code>0x</code> hexadecimal. For launchers that let the operator pick a window; <code>process_<wbr>name</code> in the config is ignored. Cannot be combined with <code>--process-name</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Find the window by process name</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--start-delay</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Seconds to wait before controlling the game</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>5</code></td>
@@ -219,6 +224,11 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;"><code>--config</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Configuration file path</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>client/<wbr>config.json</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stop-on-stdin-close</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Stop, releasing held inputs, as soon as standard input closes. A program that started the client stops it this way on Windows and Linux alike, and the client also stops if that program ends. Requires <code>--game</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Off</td>
     </tr>
   </tbody>
 </table>

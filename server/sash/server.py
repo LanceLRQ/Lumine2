@@ -67,16 +67,15 @@ from sash.special_tokens import (
 import numpy as np
 import torch
 from PIL import Image
-try:
-    from torchvision.io import decode_jpeg as _tv_decode_jpeg
-except Exception:
-    _tv_decode_jpeg = None
 from transformers import AutoProcessor
-from transformers.image_processing_utils_fast import SizeDict
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize as _smart_resize
 
 from sash import ENGINE, engine
 from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
+from sash.vision_preprocess import (
+    HAS_TORCHVISION_JPEG,
+    decode_and_resize_cpu,
+    preprocess_image,
+)
 from sash.kernels import triton_jit_guard
 triton_jit_guard.install_hooks()
 
@@ -608,29 +607,15 @@ def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
         if cur_image is None:
             return None
         raw, is_jpeg = cur_image
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t_raw = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
-            t = t_raw.unsqueeze(0) if t_raw.shape[0] == 3 else None
-        else:
-            t = None
-        if t is None:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
-        h, w = t.shape[-2:]
-        rh, rw = _smart_resize(
-            h, w, factor=_ps * _ms,
-            min_pixels=_ip.size["shortest_edge"],
-            max_pixels=_ip.size["longest_edge"],
-        )
-        t_cpu = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), resample=_ip.resample)
+        t_cpu, rh, rw, image_wh = decode_and_resize_cpu(raw, is_jpeg, _ip)
         return {
             "source_content": user_msg.get("content"),
             "raw": raw,
             "is_jpeg": is_jpeg,
-            "image_wh": (int(w), int(h)),
+            "image_wh": image_wh,
             "t_cpu": t_cpu,
-            "rh": int(rh),
-            "rw": int(rw),
+            "rh": rh,
+            "rw": rw,
         }
     except Exception:
         return None
@@ -660,34 +645,11 @@ def _image_preprocess(raw: bytes, is_jpeg: bool) -> tuple[torch.Tensor, torch.Te
     decode, and the shortcut was then costing accuracy for ~8 ms.
     """
     pre = getattr(_predecoded_tls, "entry", None)
+    predecoded = None
     if pre is not None and pre["is_jpeg"] == is_jpeg and (pre["raw"] is raw or pre["raw"] == raw):
         _predecoded_tls.entry = None
-        t, rh, rw = pre["t_cpu"], pre["rh"], pre["rw"]
-    else:
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8)).unsqueeze(0)
-        else:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t   = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)   # [1,C,H,W] u8
-        h, w   = t.shape[-2:]
-        rh, rw = _smart_resize(h, w, factor=_ps * _ms,
-                               min_pixels=_ip.size["shortest_edge"],
-                               max_pixels=_ip.size["longest_edge"])
-        t = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), resample=_ip.resample)
-
-    t = t.to(DEVICE, non_blocking=True)
-    t = _ip.rescale_and_normalize(t, _ip.do_rescale, _ip.rescale_factor,
-                                  _ip.do_normalize, _ip.image_mean, _ip.image_std)
-    bs, ch = t.shape[:2]
-    nH, nW = rh // _ps, rw // _ps
-    p = (t.reshape(bs, ch, nH // _ms, _ms, _ps, nW // _ms, _ms, _ps)
-          .permute(0, 2, 5, 3, 6, 1, 4, 7))
-    pv = (p.unsqueeze(6)
-           .expand(-1, -1, -1, -1, -1, -1, _tps, -1, -1)
-           .reshape(bs, nH * nW, ch * _tps * _ps * _ps)[0]
-           .to(dtype=DTYPE))
-    thw = torch.tensor([[1, nH, nW]], dtype=torch.long)   # kept on CPU, as before
-    return pv, thw, nH, nW
+        predecoded = (pre["t_cpu"], pre["rh"], pre["rw"])
+    return preprocess_image(raw, is_jpeg, _ip, DEVICE, DTYPE, predecoded=predecoded)
 
 
 def _tokenise_rendered(text: str, images: list[tuple[bytes, bool]]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -2563,7 +2525,7 @@ async def health():
             "sm90_unified_decode_graph": bool(getattr(_executor, "_use_unified_step_graph", False)),
             "sm90_fused_fp8_decode": bool(getattr(getattr(_executor, "arch", None), "fused_fp8_decode", False)),
             **_jit_health,
-            "jpeg_decoder": "torchvision" if _tv_decode_jpeg is not None else "PIL",
+            "jpeg_decoder": "torchvision" if HAS_TORCHVISION_JPEG else "PIL",
             "mtp_local_prefill": mtp_local_prefill,
             "mtp_local_max_tokens": mtp_local_max_tokens,
             "phase_adaptive_draft": phase_adaptive_draft,

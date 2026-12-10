@@ -1228,6 +1228,20 @@ class GameEnvTests(unittest.TestCase):
         self.assertEqual((env.game_hwnd, env.game_pid), (7, 100))
         self.assertEqual(self.desktop.activations, [7])
 
+    def test_window_id_attaches_to_that_window_without_a_process_lookup(self):
+        self.desktop.foreground = 9
+        self.desktop.windows[21] = "Second game window"
+        self.desktop.game_windows = []  # a process lookup would find nothing
+        env = self.make_env(window_id=21)
+        env.reset()
+        self.assertEqual((env.game_hwnd, env.game_pid), (21, None))
+        self.assertEqual(self.desktop.activations, [21])
+
+    def test_a_window_id_that_is_not_open_is_an_error(self):
+        env = self.make_env(window_id=0x1234)
+        with self.assertRaisesRegex(RuntimeError, "0x1234 is not open"):
+            env.reset()
+
     def test_missing_or_ambiguous_game_windows_are_errors(self):
         env = self.make_env(process_name="Game.exe")
         self.desktop.game_windows = []

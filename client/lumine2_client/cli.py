@@ -7,6 +7,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import sys
+import threading
 
 from lumine2_client.config import CONFIG_PATH, apply_config
 from lumine2_client.env.stop_hotkey import StopController
@@ -22,9 +23,14 @@ def parse_args(argv=None):
     parser.add_argument("--instruction",
                         help="Task instruction; overrides games.<game>.instruction and "
                              "default_instruction in config.json")
-    parser.add_argument("--process-name",
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--process-name",
                         help="Running game executable name, e.g. GTA5.exe (used to focus the game window); "
                              "overrides games.<game>.process_name in config.json")
+    target.add_argument("--window-id", type=window_id,
+                        help="Handle of the open game window to focus and control: an HWND on Windows, "
+                             "an X11 window id on Linux (decimal or 0x hex); process_name in "
+                             "config.json is ignored")
     parser.add_argument("--game", help="Prompt name in prompts/games/; omit to choose interactively")
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
@@ -50,7 +56,17 @@ def parse_args(argv=None):
                         help=f"JSON config file (default: {CONFIG_PATH.name} in the client directory)")
     parser.add_argument("--model-api-url", metavar="URL",
                         help="Use a compatible model service for this run; overrides MODEL_API_URL and MODEL_BASE_URL")
+    parser.add_argument("--stop-on-stdin-close", action="store_true",
+                        help="Stop as soon as standard input closes, so that a program which started "
+                             "the client (a launcher) can stop it on any system; requires --game")
     args = parser.parse_args(argv)
+    if args.stop_on_stdin_close:
+        try:
+            args.stop_descriptor = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            parser.error("--stop-on-stdin-close needs an open standard input")
+        if args.game is None:
+            parser.error("--stop-on-stdin-close needs --game")
     if args.model_api_url is not None:
         from lumine2_client.model.client import normalize_endpoint
 
@@ -76,6 +92,36 @@ def parse_args(argv=None):
     except ValueError as exc:
         parser.error(f"--frame-size: {exc}")
     return args
+
+
+def window_id(text):
+    """Parse a window handle given in decimal or 0x hexadecimal notation."""
+    try:
+        value = int(text, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a window id: {text!r}") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError("a window id must be positive")
+    return value
+
+
+def stop_when_closed(descriptor, stop_event):
+    """Set the stop event once the input behind this file descriptor ends.
+
+    The process that started the client holds the other end. It stops the
+    client by closing it, and the client also stops if that process dies.
+    The descriptor is read directly: a daemon thread left waiting inside
+    sys.stdin would abort the interpreter when the client exits on its own.
+    """
+    def watch():
+        try:
+            while os.read(descriptor, 4096):
+                pass
+        except OSError:
+            pass  # a broken input is a closed one
+        stop_event.set()
+
+    threading.Thread(target=watch, name="general-game-stop-stream", daemon=True).start()
 
 
 # prompts/games/<game>.txt holds everything up to the mode section and is shared by
@@ -192,6 +238,8 @@ def run_evaluation(run_loop, argv=None, *, controller=None):
         print("Press Ctrl+F9 to pause or resume.", flush=True)
     try:
         with StopController(**stop_options) as stop, make_model_client(endpoint=args.model_api_url) as client:
+            if args.stop_on_stdin_close:
+                stop_when_closed(args.stop_descriptor, stop.event)
             server_config = stop.call(client.check_server_config, log_path=save_path)
             prompt = load_prompt(args.game, client.mode)
             def prompt_for(instruction):
@@ -205,14 +253,16 @@ def run_evaluation(run_loop, argv=None, *, controller=None):
             def open_game():
                 return GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                       monitor_index=args.monitor_index, stop_event=stop.event,
-                                      process_name=args.process_name,
+                                      process_name=args.process_name, window_id=args.window_id,
                                       crop_to_window=crop_to_window)
 
             # Linux asks for screen-sharing consent, which must not eat into the
             # countdown or cover the game; Windows starts capture afterwards.
             game = open_game() if CAPTURE_BEFORE_COUNTDOWN else None
             try:
-                if args.process_name:
+                if args.window_id is not None:
+                    print(f"Model ready; focusing game window {args.window_id:#x} in {args.start_delay:g}s.", flush=True)
+                elif args.process_name:
                     print(f"Model ready; focusing game process {args.process_name} in {args.start_delay:g}s.", flush=True)
                 else:
                     print(f"Model ready; switch to the open game within {args.start_delay:g}s.", flush=True)
