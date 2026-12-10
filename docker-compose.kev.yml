@@ -7,7 +7,7 @@ services:
   lumine2-server:
     volumes:
       - ${KEV_REPO_DIR:-/mnt/data/apps/lumine-kev/repo}:/app/kev-repo:ro
-      - ${KEV_CKPT_DIR:-/mnt/data/apps/lumine-kev/checkpoints/colab-full-a100-20261210-064052}:/app/kev-ckpt:ro
+      - ${KEV_CKPT_DIR:-/mnt/data/apps/lumine-kev/checkpoints/colab-v2-a100-20261210-123503}:/app/kev-ckpt:ro
     environment:
       - PYTHONPATH=/app/server:/app/kev-repo/packages
       - KEV_CKPT_DIR=/app/kev-ckpt
@@ -15,6 +15,10 @@ services:
       - KEV_ASYNC_EVICT=${KEV_ASYNC_EVICT:-1}
       - KEV_SHARE_MTP_WEIGHTS=${KEV_SHARE_MTP_WEIGHTS:-1}
       - KEV_WINDOW_FRAMES=${KEV_WINDOW_FRAMES:-0}
+      - KEV_SAMPLE=${KEV_SAMPLE:-1}
+      - KEV_TOP_P=${KEV_TOP_P:-0.75}
+      - KEV_IDLE_BREAKOUT_TURNS=${KEV_IDLE_BREAKOUT_TURNS:-6}
+      - KEV_THINK_BREAKOUT_TAU=${KEV_THINK_BREAKOUT_TAU:-0.25}
       # Default off for dynamic gameplay frames; set 1 to opt into perceptual vision cache.
       - VISION_FEATURE_CACHE=${VISION_FEATURE_CACHE:-0}
     command:
